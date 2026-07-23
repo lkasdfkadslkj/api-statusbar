@@ -55,6 +55,12 @@ H = 40
 ROW_Y = (13, 29)   # 두 줄의 세로 중심
 MARGIN_RIGHT = 12
 
+# Win32 상수
+GA_ROOT = 2
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+
 
 def _rect(hwnd):
     r = wintypes.RECT()
@@ -71,7 +77,6 @@ class TaskbarBar:
         self._flash_text = None  # 일시 표시 메시지(보정 결과 등)
         self._flash_until = 0.0
         self._source = "api"     # 마지막 값의 출처: desktop | api
-        self._last_geom = None   # 마지막 적용한 창 위치(중복 재배치 방지)
         # 지난 실행의 마지막 값을 디스크에서 복원(재시작·벌칙 중에도 값 표시)
         cached = config.load_cache()
         if cached and cached.get("data"):
@@ -83,37 +88,68 @@ class TaskbarBar:
         self._lock = threading.Lock()
         self._stop = threading.Event()
 
+        self.bg = self.cfg.get("taskbar_bg", BG)
         self.root = tk.Tk()
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        try:
-            self.root.attributes("-toolwindow", True)  # alt-tab/작업표시줄 버튼 제외
-        except tk.TclError:
-            pass
-        bg = self.cfg.get("taskbar_bg", BG)
-        self.root.config(bg=bg)
-        self.canvas = tk.Canvas(self.root, width=W, height=H, bg=bg,
-                                highlightthickness=0, bd=0)
-        self.canvas.pack()
+        self.root.withdraw()   # 안 보이는 홀더. 실제 표시는 작업표시줄별 오버레이 창.
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="지금 새로고침", command=self._refresh_now)
         self.menu.add_command(label="설정 파일 열기", command=self._open_config)
         self.menu.add_separator()
         self.menu.add_command(label="종료", command=self._quit)
-        for w in (self.root, self.canvas):
-            w.bind("<Button-3>", self._on_menu)
 
-        self._place()
+        self.panels = {}        # {작업표시줄 hwnd: (win, canvas)}
+        self._panel_geom = {}   # {작업표시줄 hwnd: "x,y"} 중복 재배치 방지
+        self._sync_panels()
+
         threading.Thread(target=self._worker, daemon=True).start()
         self._tick()
         self._reposition_loop()
 
-    # ---- 위치: 작업표시줄 트레이 옆에 겹치기 (가로/세로 방향 모두 대응) ----
-    def _place(self):
-        tb = u32.FindWindowW("Shell_TrayWnd", None)
-        if not tb:
-            return
+    # ---- 작업표시줄 감지 & 패널 관리 (듀얼 모니터 지원) ----
+    def _taskbar_hwnds(self):
+        """config['monitor']에 따라 표시할 작업표시줄 hwnd 목록.
+        Shell_TrayWnd=주 모니터, Shell_SecondaryTrayWnd=보조 모니터마다 1개."""
+        mode = self.cfg.get("monitor", "all")
+        primary = u32.FindWindowW("Shell_TrayWnd", None)
+        secondaries = []
+        prev = 0
+        while True:
+            h = u32.FindWindowExW(0, prev, "Shell_SecondaryTrayWnd", None)
+            if not h:
+                break
+            secondaries.append(h)
+            prev = h
+        if mode == "primary":
+            return [primary] if primary else []
+        if mode == "secondary":
+            return secondaries
+        return ([primary] if primary else []) + secondaries   # all(기본)
+
+    @staticmethod
+    def _hwnd(win):
+        win.update_idletasks()
+        return u32.GetAncestor(win.winfo_id(), GA_ROOT)
+
+    def _create_panel(self, tb):
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        try:
+            win.attributes("-toolwindow", True)
+        except tk.TclError:
+            pass
+        win.config(bg=self.bg)
+        canvas = tk.Canvas(win, width=W, height=H, bg=self.bg,
+                           highlightthickness=0, bd=0)
+        canvas.pack()
+        for w in (win, canvas):
+            w.bind("<Button-3>", self._on_menu)
+        self.panels[tb] = (win, canvas)
+
+    def _place_one(self, tb, win):
+        """트레이 옆에 배치(가로/세로 대응 + rect 클램프).
+        보조 모니터는 좌표가 음수라 geometry 대신 SetWindowPos 사용."""
         tbr = _rect(tb)
         tbw, tbh = tbr.right - tbr.left, tbr.bottom - tbr.top
         tray = u32.FindWindowExW(tb, 0, "TrayNotifyWnd", None)
@@ -128,19 +164,33 @@ class TaskbarBar:
             y = top - H - MARGIN_RIGHT
         x += int(self.cfg.get("taskbar_x_offset", 0))
         y += int(self.cfg.get("taskbar_y_offset", 0))
-        # 작업표시줄 rect 안으로 클램프 → 다중모니터/좁은 바에서도 화면 밖으로 안 나감
         x = min(max(x, tbr.left), max(tbr.left, tbr.right - W))
         y = min(max(y, tbr.top), max(tbr.top, tbr.bottom - H))
-        geom = f"{W}x{H}+{x}+{y}"
-        if geom != self._last_geom:         # 위치가 바뀔 때만 geometry 적용(불필요한 재배치 방지)
-            self.root.geometry(geom)
-            self._last_geom = geom
-        self.root.attributes("-topmost", True)
+        key = f"{x},{y}"
+        if self._panel_geom.get(tb) != key:   # 위치가 바뀔 때만 적용
+            u32.SetWindowPos(self._hwnd(win), 0, x, y, W, H,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            self._panel_geom[tb] = key
+        win.attributes("-topmost", True)
+
+    def _sync_panels(self):
+        """작업표시줄 목록과 패널을 동기화(모니터 연결/해제 대응) 후 재배치."""
+        wanted = self._taskbar_hwnds()
+        for tb in wanted:
+            if tb not in self.panels:
+                self._create_panel(tb)
+        for tb in list(self.panels):
+            if tb not in wanted:                 # 사라진 작업표시줄
+                win, _ = self.panels.pop(tb)
+                self._panel_geom.pop(tb, None)
+                win.destroy()
+        for tb, (win, _) in self.panels.items():
+            self._place_one(tb, win)
 
     def _reposition_loop(self):
         if self._stop.is_set():
             return
-        self._place()
+        self._sync_panels()
         self.root.after(5000, self._reposition_loop)  # 작업표시줄은 거의 안 움직임
 
     # ---- 데이터 ----
@@ -212,8 +262,7 @@ class TaskbarBar:
             return ORANGE
         return GREEN
 
-    def _row(self, cy, label, pct, severity, dim=False):
-        c = self.canvas
+    def _row(self, c, cy, label, pct, severity, dim=False):
         ox = PADX
         txt_col = GREY if dim else TEXT
         c.create_text(ox, cy, text=label, anchor="w", fill=txt_col, font=FONT)
@@ -236,7 +285,12 @@ class TaskbarBar:
             stale = self._stale
             err = self._err
             flash = self._flash_text if time.time() < self._flash_until else None
-        c = self.canvas
+        for _win, canvas in self.panels.values():
+            self._render(canvas, s, stale, err, flash)
+        if not self._stop.is_set():
+            self.root.after(1000, self._tick)
+
+    def _render(self, c, s, stale, err, flash):
         c.delete("all")
         if flash:
             c.create_text(W // 2, H // 2, text=flash, fill=TEXT, font=FONT)
@@ -253,12 +307,10 @@ class TaskbarBar:
             c.create_text(W // 2, H // 2, text=msg, fill=GREY, font=FONT)
         else:
             # 마지막 성공값 표시. 실패 중이면 흐리게(dim).
-            self._row(ROW_Y[0], "Claude 5h", s.session.percent,
+            self._row(c, ROW_Y[0], "Claude 5h", s.session.percent,
                       s.session.severity, dim=stale)
-            self._row(ROW_Y[1], "Claude 7d", s.weekly.percent,
+            self._row(c, ROW_Y[1], "Claude 7d", s.weekly.percent,
                       s.weekly.severity, dim=stale)
-        if not self._stop.is_set():
-            self.root.after(1000, self._tick)
 
     # ---- 메뉴/조작 ----
     def _on_menu(self, e):

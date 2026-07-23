@@ -21,7 +21,8 @@ DEFAULTS = {
     "widget_y": 80,           # 위젯 창 위치 y
     "always_on_top": True,    # 항상 위
     "opacity": 0.92,          # 창 불투명도 0~1
-    # 작업표시줄(taskbar.py) 전용 - 위치 미세조정
+    # 작업표시줄(taskbar.py) 전용
+    "monitor": "all",         # 표시할 작업표시줄: all(모든 모니터) | primary | secondary
     "taskbar_x_offset": 0,    # +면 오른쪽, -면 왼쪽으로 이동
     "taskbar_y_offset": 0,    # +면 아래, -면 위로 이동
 }
