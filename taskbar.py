@@ -77,6 +77,7 @@ class TaskbarBar:
         self._flash_text = None  # 일시 표시 메시지(보정 결과 등)
         self._flash_until = 0.0
         self._source = "api"     # 마지막 값의 출처: desktop | api
+        self._retry_until = 0.0  # 429 쿨다운 종료 시각(워커/수동 새로고침 공유)
         # 지난 실행의 마지막 값을 디스크에서 복원(재시작·벌칙 중에도 값 표시)
         cached = config.load_cache()
         if cached and cached.get("data"):
@@ -208,14 +209,12 @@ class TaskbarBar:
                     self._set(s, source="desktop")
                     self._stop.wait(check)
                     continue
-            # 폴백: 데스크톱 앱 캐시가 없거나 오래됨
+            # 폴백: 데스크톱 앱 캐시가 없거나 오래됨(예: 절전 복귀 직후, 앱 꺼짐)
             now = time.time()
-            if now - last_fallback >= fallback_interval:
+            if now - last_fallback >= fallback_interval and now >= self._retry_until:
                 s = api.get_status()
                 self._set(s, source="api")
                 last_fallback = now
-                if not s.ok and s.retry_after:
-                    last_fallback = now + s.retry_after - fallback_interval + 5
             self._stop.wait(check)
 
     def _flash(self, text, secs=4):
@@ -232,9 +231,25 @@ class TaskbarBar:
                 self._set(s, source="desktop")
                 self._flash("갱신됨 ✓ (데스크톱 캐시)")
                 return
+            # 캐시가 오래됨 → API 폴백. 단 429 쿨다운 중이면 때리지 않는다
+            # (재시도할수록 벌칙이 늘어남). 절전 복귀 직후가 대표적인 경우.
+            left = self._retry_until - time.time()
+            if left > 0:
+                if cached is not None and self._good is None:
+                    # 표시할 값이 아예 없으면 오래된 샘플이라도 흐리게 띄운다
+                    self._set(cached[0], source="desktop")
+                    with self._lock:
+                        self._stale = True
+                self._flash(f"대기중 {int(left // 60) + 1}분", 5)
+                return
             s = api.get_status()
             self._set(s, source="api")
-            self._flash("갱신됨 ✓" if s.ok else f"실패: {s.error}")
+            if s.ok:
+                self._flash("갱신됨 ✓")
+            elif s.retry_after:
+                self._flash(f"한도 초과 · {s.retry_after // 60 + 1}분 후 재시도", 6)
+            else:
+                self._flash(f"실패: {s.error}", 6)
         threading.Thread(target=run, daemon=True).start()
 
     def _set(self, s, source="api"):
@@ -250,6 +265,8 @@ class TaskbarBar:
             else:
                 self._stale = True   # 마지막 성공값(_good)은 그대로 유지
                 self._err = s.error
+                if s.retry_after:    # 429: 서버가 준 대기 시간을 전역으로 지킨다
+                    self._retry_until = time.time() + s.retry_after
 
     # ---- 렌더 ----
     @staticmethod
