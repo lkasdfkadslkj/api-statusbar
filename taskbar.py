@@ -205,15 +205,21 @@ class TaskbarBar:
             cached = desktop_cache.read_latest()
             if cached is not None:
                 s, age = cached
+                # 로컬 파일 값은 항상 표시. 아주 오래됐을 때만 흐리게(dim).
+                self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER)
                 if age < desktop_cache.STALE_AFTER:
-                    self._set(s, source="desktop")
-                    self._stop.wait(check)
+                    self._stop.wait(check)     # 충분히 신선 → API 건드리지 않음
                     continue
-            # 폴백: 데스크톱 앱 캐시가 없거나 오래됨(예: 절전 복귀 직후, 앱 꺼짐)
+            # 폴백: 데스크톱 캐시가 없거나(앱 미실행) 오래됨. 쿨다운/한도 준수.
             now = time.time()
             if now - last_fallback >= fallback_interval and now >= self._retry_until:
                 s = api.get_status()
-                self._set(s, source="api")
+                if s.ok:
+                    self._set(s, source="api")
+                elif s.retry_after:            # 429: 쿨다운만 기록, 표시값은 유지
+                    with self._lock:
+                        self._retry_until = time.time() + s.retry_after
+                # 실패해도 위에서 띄운 desktop 값을 회색으로 만들지 않는다
                 last_fallback = now
             self._stop.wait(check)
 
@@ -252,11 +258,11 @@ class TaskbarBar:
                 self._flash(f"실패: {s.error}", 6)
         threading.Thread(target=run, daemon=True).start()
 
-    def _set(self, s, source="api"):
+    def _set(self, s, source="api", stale=False):
         with self._lock:
             if s.ok:
                 self._good = s
-                self._stale = False
+                self._stale = stale
                 self._err = None
                 self._source = source
                 if source == "api":   # 데스크톱 캐시는 이미 디스크에 있으니 재저장 불필요

@@ -25,7 +25,12 @@ from usage_api import Limit, Status
 CACHE_PATH = (Path.home() / "AppData" / "Roaming" / "Claude"
               / "plan-usage-history.json")
 
-STALE_AFTER = 20 * 60  # 이보다 오래된 샘플이면 데스크톱 앱이 꺼진 것으로 간주
+# 이보다 오래되면 데스크톱 앱이 꺼진 것으로 보고 API 폴백을 '시도'하는 기준.
+# (유휴/절전 중엔 이 기기 사용량이 안 늘므로 값은 그대로 유효 → 넉넉히 60분)
+STALE_AFTER = 60 * 60
+# 이보다 오래된 값만 '오래됨'으로 흐리게(dim) 표시. 5시간 창이 리셋됐을 수 있는
+# 구간부터는 값이 실제와 다를 수 있으므로 그때만 신뢰도를 낮춰 보여준다.
+DIM_AFTER = 3 * 60 * 60
 
 
 def _sev(pct: int | None) -> str:
