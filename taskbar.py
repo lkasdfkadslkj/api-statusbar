@@ -27,10 +27,51 @@ import desktop_cache
 import usage_api as api
 
 u32 = ctypes.windll.user32
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
-except Exception:
-    pass
+
+# ctypes 기본 반환형은 c_int(부호 있는 32비트)다. 64비트 Windows에서 HWND는
+# 포인터이므로 값이 0x80000000 을 넘으면 음수로 잘려 엉뚱한 창을 가리킨다.
+# (작업표시줄을 못 찾거나 위젯이 안 뜨는 산발적 증상의 원인) → 명시적으로 지정.
+u32.FindWindowW.restype = wintypes.HWND
+u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+u32.FindWindowExW.restype = wintypes.HWND
+u32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND,
+                              wintypes.LPCWSTR, wintypes.LPCWSTR]
+u32.GetAncestor.restype = wintypes.HWND
+u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+u32.GetWindowRect.restype = wintypes.BOOL
+u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+u32.SetWindowPos.restype = wintypes.BOOL
+u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             wintypes.UINT]
+
+
+def _init_dpi():
+    """모니터별 배율이 다른 듀얼 모니터에서 좌표가 어긋나지 않게 한다.
+
+    per-monitor v2(가장 정확) → per-monitor → 시스템 DPI 순으로 시도.
+    시스템 DPI 인식만 켜면 보조 모니터 배율이 다를 때 위치·크기가 틀어진다.
+    """
+    try:   # Win10 1703+ : per-monitor v2
+        u32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return "per-monitor-v2"
+    except (AttributeError, OSError):
+        pass
+    try:   # Win8.1+ : PROCESS_PER_MONITOR_DPI_AWARE = 2
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return "per-monitor"
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        return "system"
+    except Exception:
+        return "none"
+
+
+DPI_MODE = _init_dpi()
 
 # --- 색 (Win11 다크 작업표시줄 기준) ---
 BG = "#1f2023"          # 작업표시줄과 비슷한 다크 (config 로 변경 가능)
@@ -56,6 +97,7 @@ ROW_Y = (13, 29)   # 두 줄의 세로 중심
 MARGIN_RIGHT = 12
 
 # Win32 상수
+ERROR_ALREADY_EXISTS = 183
 GA_ROOT = 2
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
@@ -68,9 +110,34 @@ def _rect(hwnd):
     return r
 
 
+def _pos_int(v, default, lo=0, hi=None):
+    """설정 파일에서 온 값을 정수로 안전하게 변환.
+
+    사용자가 config.json 을 직접 편집하다 null/문자열/음수를 넣어도
+    TypeError 로 죽지 않고 기본값 또는 허용 범위로 수렴하게 한다.
+    """
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    if n < lo:
+        return lo
+    if hi is not None and n > hi:
+        return hi
+    return n
+
+
 class TaskbarBar:
     def __init__(self):
         self.cfg = config.load()
+        # config.json 을 손으로 편집하다 null/문자열이 들어가도 죽지 않게 정규화.
+        self.cfg["crit_pct"] = _pos_int(self.cfg.get("crit_pct"), 95, lo=1, hi=100)
+        self.cfg["taskbar_x_offset"] = _pos_int(
+            self.cfg.get("taskbar_x_offset"), 0, lo=-4000, hi=4000)
+        self.cfg["taskbar_y_offset"] = _pos_int(
+            self.cfg.get("taskbar_y_offset"), 0, lo=-4000, hi=4000)
+        if self.cfg.get("monitor") not in ("all", "primary", "secondary"):
+            self.cfg["monitor"] = "all"
         self._good = None       # 마지막 성공 Status
         self._stale = False     # 최근 조회 실패(만료/429/네트워크) 여부
         self._err = None        # 마지막 실패 메시지
@@ -89,9 +156,14 @@ class TaskbarBar:
         self._lock = threading.Lock()
         self._stop = threading.Event()
 
-        self.bg = self.cfg.get("taskbar_bg", BG)
         self.root = tk.Tk()
         self.root.withdraw()   # 안 보이는 홀더. 실제 표시는 작업표시줄별 오버레이 창.
+        # 잘못된 색 문자열이면 Canvas 생성 시 TclError 로 죽으므로 미리 검증.
+        self.bg = self.cfg.get("taskbar_bg", BG)
+        try:
+            self.root.winfo_rgb(self.bg)
+        except (tk.TclError, TypeError):
+            self.bg = BG
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="지금 새로고침", command=self._refresh_now)
@@ -163,8 +235,8 @@ class TaskbarBar:
             top = trr.top if trr else tbr.bottom - 200
             x = tbr.left + (tbw - W) // 2
             y = top - H - MARGIN_RIGHT
-        x += int(self.cfg.get("taskbar_x_offset", 0))
-        y += int(self.cfg.get("taskbar_y_offset", 0))
+        x += self.cfg["taskbar_x_offset"]      # __init__ 에서 정규화됨
+        y += self.cfg["taskbar_y_offset"]
         x = min(max(x, tbr.left), max(tbr.left, tbr.right - W))
         y = min(max(y, tbr.top), max(tbr.top, tbr.bottom - H))
         key = f"{x},{y}"
@@ -198,30 +270,41 @@ class TaskbarBar:
     # 1순위: Claude 데스크톱 앱이 이미 5분마다 남기는 로컬 캐시(API 호출 0회).
     # 캐시가 없거나 오래됐으면(데스크톱 앱 꺼짐) /usage 엔드포인트로 폴백.
     def _worker(self):
-        check = self.cfg.get("desktop_cache_check", 20)
-        fallback_interval = self.cfg.get("poll_seconds", 900)
-        last_fallback = 0.0
+        check = _pos_int(self.cfg.get("desktop_cache_check"), 20, lo=5)
+        interval = _pos_int(self.cfg.get("poll_seconds"), 900, lo=600)
+        self._last_fallback = 0.0
         while not self._stop.is_set():
-            cached = desktop_cache.read_latest()
-            if cached is not None:
-                s, age = cached
-                # 로컬 파일 값은 항상 표시. 아주 오래됐을 때만 흐리게(dim).
-                self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER)
-                if age < desktop_cache.STALE_AFTER:
-                    self._stop.wait(check)     # 충분히 신선 → API 건드리지 않음
-                    continue
-            # 폴백: 데스크톱 캐시가 없거나(앱 미실행) 오래됨. 쿨다운/한도 준수.
-            now = time.time()
-            if now - last_fallback >= fallback_interval and now >= self._retry_until:
-                s = api.get_status()
-                if s.ok:
-                    self._set(s, source="api")
-                elif s.retry_after:            # 429: 쿨다운만 기록, 표시값은 유지
-                    with self._lock:
-                        self._retry_until = time.time() + s.retry_after
-                # 실패해도 위에서 띄운 desktop 값을 회색으로 만들지 않는다
-                last_fallback = now
+            # 사이클을 방어한다. 예외가 새면 워커 스레드가 조용히 죽어
+            # 위젯이 마지막 값에서 영구히 멈춘다(사용자는 원인을 알 수 없음).
+            try:
+                self._worker_once(interval)
+            except Exception:
+                pass
             self._stop.wait(check)
+
+    def _worker_once(self, interval):
+        """워커 1회 사이클. 예외는 호출자(_worker)가 흡수한다."""
+        cached = desktop_cache.read_latest()
+        if cached is not None:
+            s, age = cached
+            # 로컬 파일 값은 항상 표시. 아주 오래됐을 때만 흐리게(dim).
+            self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER)
+            if age < desktop_cache.STALE_AFTER:
+                return            # 충분히 신선 → API 를 건드리지 않음
+        # 폴백: 데스크톱 캐시가 없거나(앱 미실행) 오래됨. 쿨다운/한도 준수.
+        now = time.time()
+        with self._lock:
+            retry_until = self._retry_until
+        if now - self._last_fallback < interval or now < retry_until:
+            return
+        self._last_fallback = now
+        s = api.get_status()
+        if s.ok:
+            self._set(s, source="api")
+        elif s.retry_after:       # 429: 쿨다운만 기록, 표시 중인 값은 유지
+            with self._lock:
+                self._retry_until = time.time() + s.retry_after
+        # 폴백이 실패해도 위에서 띄운 desktop 값을 회색으로 만들지 않는다
 
     def _flash(self, text, secs=4):
         with self._lock:
@@ -239,13 +322,13 @@ class TaskbarBar:
                 return
             # 캐시가 오래됨 → API 폴백. 단 429 쿨다운 중이면 때리지 않는다
             # (재시도할수록 벌칙이 늘어남). 절전 복귀 직후가 대표적인 경우.
-            left = self._retry_until - time.time()
+            with self._lock:                      # 공유 상태는 락 안에서 읽는다
+                left = self._retry_until - time.time()
+                have_value = self._good is not None
             if left > 0:
-                if cached is not None and self._good is None:
+                if cached is not None and not have_value:
                     # 표시할 값이 아예 없으면 오래된 샘플이라도 흐리게 띄운다
-                    self._set(cached[0], source="desktop")
-                    with self._lock:
-                        self._stale = True
+                    self._set(cached[0], source="desktop", stale=True)
                 self._flash(f"대기중 {int(left // 60) + 1}분", 5)
                 return
             s = api.get_status()
@@ -259,20 +342,24 @@ class TaskbarBar:
         threading.Thread(target=run, daemon=True).start()
 
     def _set(self, s, source="api", stale=False):
+        save = False
         with self._lock:
             if s.ok:
                 self._good = s
                 self._stale = stale
                 self._err = None
                 self._source = source
-                if source == "api":   # 데스크톱 캐시는 이미 디스크에 있으니 재저장 불필요
-                    config.save_cache({"ts": time.time(),
-                                       "data": api.status_to_dict(s)})
+                # 데스크톱 캐시 값은 이미 디스크에 있으니 재저장 불필요
+                save = source == "api"
             else:
                 self._stale = True   # 마지막 성공값(_good)은 그대로 유지
                 self._err = s.error
                 if s.retry_after:    # 429: 서버가 준 대기 시간을 전역으로 지킨다
                     self._retry_until = time.time() + s.retry_after
+        if save:
+            # 디스크 쓰기는 락 밖에서. 락을 쥔 채 I/O 를 하면 그 사이 메인 스레드의
+            # _tick(렌더)이 락을 기다리며 잠깐 멈출 수 있다.
+            config.save_cache({"ts": time.time(), "data": api.status_to_dict(s)})
 
     # ---- 렌더 ----
     @staticmethod
@@ -359,5 +446,24 @@ class TaskbarBar:
         self.root.mainloop()
 
 
+def _claim_single_instance():
+    """이미 실행 중이면 False. 오버레이가 겹쳐 두 개 뜨는 것을 막는다.
+
+    반환된 핸들은 프로세스가 살아있는 동안 유지해야 하므로 호출자가 보관한다.
+    (mutex 는 프로세스 종료 시 OS 가 자동 해제)
+    """
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
+                                 wintypes.LPCWSTR]
+    h = k32.CreateMutexW(None, False, "ClaudeTaskbar_SingleInstance_v1")
+    if not h:
+        return None, True                  # mutex 생성 실패 시엔 실행을 막지 않음
+    return h, k32.GetLastError() != ERROR_ALREADY_EXISTS
+
+
 if __name__ == "__main__":
+    _mutex, first = _claim_single_instance()
+    if not first:
+        raise SystemExit(0)                # 이미 실행 중 → 조용히 종료
     TaskbarBar().run()
