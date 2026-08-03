@@ -273,6 +273,7 @@ class TaskbarBar:
         check = _pos_int(self.cfg.get("desktop_cache_check"), 20, lo=5)
         interval = _pos_int(self.cfg.get("poll_seconds"), 900, lo=600)
         self._last_fallback = 0.0
+        seen = time.time()
         while not self._stop.is_set():
             # 사이클을 방어한다. 예외가 새면 워커 스레드가 조용히 죽어
             # 위젯이 마지막 값에서 영구히 멈춘다(사용자는 원인을 알 수 없음).
@@ -281,6 +282,14 @@ class TaskbarBar:
             except Exception:
                 pass
             self._stop.wait(check)
+            now = time.time()
+            # 절전/최대절전 복귀 감지: 자는 동안 벽시계만 훌쩍 흘렀다면
+            # 표시 중인 값은 몇 시간~며칠 묵은 것이다(5시간 창은 그새 여러 번
+            # 리셋됨). 폴백 주기 제한을 풀어 다음 사이클에서 즉시 한 번 조회한다.
+            # 429 쿨다운(_retry_until)은 서버가 정한 것이라 그대로 지킨다.
+            if now - seen > check * 3 + 60:
+                self._last_fallback = 0.0
+            seen = now
 
     def _worker_once(self, interval):
         """워커 1회 사이클. 예외는 호출자(_worker)가 흡수한다."""

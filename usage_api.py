@@ -11,28 +11,20 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 
-CRED_PATH = Path.home() / ".claude" / ".credentials.json"
+import token_store
+
+CRED_PATH = token_store.CRED_PATH
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 BETA = "oauth-2025-04-20"
 
 
-def _access_token() -> str:
-    d = json.loads(CRED_PATH.read_text(encoding="utf-8"))
-    oauth = d.get("claudeAiOauth") or d.get("claude_ai_oauth") or {}
-    tok = oauth.get("accessToken") or oauth.get("access_token")
-    if not tok:
-        raise RuntimeError("credentials.json 에서 accessToken 을 찾지 못함")
-    return tok
-
-
-def fetch_usage() -> dict:
+def fetch_usage(force_refresh: bool = False) -> dict:
     """usage 엔드포인트 원본 JSON 반환."""
     req = urllib.request.Request(
         USAGE_URL,
         headers={
-            "Authorization": f"Bearer {_access_token()}",
+            "Authorization": f"Bearer {token_store.get_access_token(force_refresh)}",
             "anthropic-beta": BETA,
             "Accept": "application/json",
             "User-Agent": "claude-usage-tray/1.0",
@@ -89,7 +81,17 @@ def _limit_from(section: dict | None, lim: dict | None) -> Limit:
 def get_status() -> Status:
     """파싱된 5시간/주간 사용률 반환. 실패 시 ok=False."""
     try:
-        data = fetch_usage()
+        try:
+            data = fetch_usage()
+        except urllib.error.HTTPError as e:
+            # 401 = 들고 있던 액세스 토큰이 죽음. 강제 갱신 후 딱 한 번만 재시도.
+            # (그래도 401 이면 refresh 토큰까지 죽은 것 → 아래에서 재로그인 안내)
+            if e.code != 401:
+                raise
+            data = fetch_usage(force_refresh=True)
+    except token_store.AuthError as e:
+        return Status(_none_limit(), _none_limit(), 0, 0,
+                      ok=False, error=str(e)[:80])
     except urllib.error.HTTPError as e:
         retry = None
         if e.code == 429:
