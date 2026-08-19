@@ -1,11 +1,13 @@
 """config.py - 트레이 앱 설정 로드/저장.
 
-설정 위치: %APPDATA%/claude-usage-tray/config.json
+설정 위치: Windows %APPDATA%/claude-usage-tray/config.json
+         macOS   ~/Library/Application Support/claude-usage-tray/config.json
 """
 from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 DEFAULTS = {
@@ -35,6 +37,8 @@ def save(cfg: dict) -> None:
 
 
 def config_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "claude-usage-tray"
     base = os.environ.get("APPDATA") or str(Path.home())
     return Path(base) / "claude-usage-tray"
 

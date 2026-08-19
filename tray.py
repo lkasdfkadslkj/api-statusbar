@@ -1,15 +1,18 @@
-"""tray.py - Claude 사용량 트레이 앱 (Windows)
+"""tray.py - Claude 사용량 트레이 앱 (Windows / macOS)
 
 /usage 와 동일한 소스(Anthropic OAuth usage 엔드포인트)에서 계정 전체의
-실제 5시간/주간 사용률을 가져와 트레이에 표시한다.
+실제 5시간/주간 사용률을 가져와 트레이(Windows) / 메뉴바(macOS)에 표시한다.
+macOS는 pystray가 pyobjc(AppKit)를 통해 NSStatusItem을 그린다.
 
 실행:  python tray.py
-빌드:  pyinstaller --onefile --noconsole --name ClaudeUsage tray.py
+빌드:  Windows - pyinstaller --onefile --noconsole --name ClaudeUsage tray.py
+      macOS   - pyinstaller --windowed --name ClaudeUsage tray.py
 """
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import threading
 from datetime import datetime, timezone
 
@@ -31,8 +34,15 @@ RED = (200, 60, 60)
 GREY = (90, 96, 110)
 
 
+FONT_CANDIDATES = (
+    ("segoeui.ttf", "arial.ttf")
+    if sys.platform != "darwin"
+    else ("/System/Library/Fonts/SFNSText.ttf", "/System/Library/Fonts/Helvetica.ttc")
+) + ("DejaVuSans.ttf",)
+
+
 def _load_font(size: int):
-    for name in ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"):
+    for name in FONT_CANDIDATES:
         try:
             return ImageFont.truetype(name, size)
         except OSError:
@@ -152,6 +162,9 @@ def _mi_credit(_):
 
 def _open_config(icon, item):
     p = config.ensure_file()
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", str(p)])
+        return
     try:
         os.startfile(str(p))  # type: ignore[attr-defined]
     except Exception:

@@ -3,7 +3,8 @@
 Claude 데스크톱 앱(트레이의 GUI 버전)은 켜져 있는 동안 자체적으로
 usage 엔드포인트를 5분(300초)마다 폴링해 아래 파일에 이력을 남긴다:
 
-  %APPDATA%/Claude/plan-usage-history.json
+  Windows: %APPDATA%/Claude/plan-usage-history.json
+  macOS:   ~/Library/Application Support/Claude/plan-usage-history.json
   {"version":2,"samples":[{"t":<ms epoch>,"org":"<uuid>",
                             "u":{"fh":<5h %>,"sd":<7d %>}}, ...]}
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,13 +26,18 @@ from pathlib import Path
 from usage_api import Limit, Status
 
 def _cache_path() -> Path:
-    """%APPDATA%\\Claude\\plan-usage-history.json.
+    """Claude 데스크톱 앱의 usage 캐시 파일 경로.
 
-    AppData/Roaming 을 하드코딩하지 않는다. 로밍 프로파일이 다른 위치로
-    리다이렉트된 환경에서 config.py(%APPDATA% 사용)와 어긋나는 것을 막는다.
+    macOS: ~/Library/Application Support/Claude/plan-usage-history.json
+    Windows: %APPDATA%\\Claude\\plan-usage-history.json
+    (AppData/Roaming 을 하드코딩하지 않는다. 로밍 프로파일이 다른 위치로
+    리다이렉트된 환경에서 config.py(%APPDATA% 사용)와 어긋나는 것을 막는다.)
     """
-    base = os.environ.get("APPDATA")
-    root = Path(base) if base else Path.home() / "AppData" / "Roaming"
+    if sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        base = os.environ.get("APPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Roaming"
     return root / "Claude" / "plan-usage-history.json"
 
 
