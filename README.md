@@ -2,6 +2,9 @@
 
 Windows 작업표시줄에 Claude 5시간 / 주간 사용률을 실시간으로 표시하는 위젯.
 
+> 이 브랜치(`windows`)는 작업표시줄 오버레이 버전이다. macOS 메뉴바 트레이 아이콘
+> 버전은 [`macos` 브랜치](../../tree/macos)를 참고.
+
 ```
 Claude 5h [====      ] 30%
 Claude 7d [==        ]  4%
@@ -35,7 +38,8 @@ Claude 7d [==        ]  4%
 
 ## 실행
 
-1. [Releases](../../releases/latest)에서 `ClaudeTaskbar.exe` 다운로드
+1. [Releases](../../releases)에서 `v`로 시작하는(=`macos-` 아닌) 최신 릴리즈의
+   `ClaudeTaskbar.exe` 다운로드
 2. 더블클릭 실행 — 작업표시줄 시계 왼쪽에 자동으로 붙는다
 3. 우클릭 메뉴: 새로고침 / 설정 파일 열기 / 종료
 
