@@ -5,7 +5,7 @@ a = Analysis(
     ['tray.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('sparkle_source.png', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -45,7 +45,7 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='ClaudeUsage.app',
-    icon=None,
+    icon='icon.icns',
     bundle_identifier='com.hanjaekyeong.claudeusage',
     info_plist={
         'LSUIElement': True,   # Dock 아이콘 숨김 - 메뉴바 트레이 아이콘만 표시

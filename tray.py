@@ -35,15 +35,18 @@ _last_fallback = 0.0
 _retry_until = 0.0
 
 # ---- 메뉴바 필(pill) 아이콘 렌더링 ----
-# 레티나에서 흐릿하지 않도록 실제 포인트 크기의 3배로 그린 뒤 NSImage 에
-# setSize_ 로 포인트 크기를 되돌려 알려준다(WideIcon._assert_image 참고).
-SCALE = 3
+# 레티나에서 흐릿하지 않도록 실제 포인트 크기의 배수로 그린 뒤 NSImage 에
+# setSize_ 로 포인트 크기를 되돌려 알려준다(WideIcon._assert_image 참고). 대부분의
+# Retina Mac 내장 디스플레이는 backingScaleFactor 가 2이므로 2로 맞춘다 - 3배로
+# 오버샘플링하면 실제 화면에 그릴 때 2배로 다운샘플되며 미세하게 리샘플링돼
+# 가는 숫자 획이 더 흐릿/두껍게 보이는 원인이 될 수 있다.
+SCALE = 2
 PILL_H_PT = 16
 PILL_H = PILL_H_PT * SCALE
 PAD_X = 0
 GLYPH_D = 14 * SCALE
-GAP = 1 * SCALE
-COL_GAP = 2 * SCALE
+GAP = 6 * SCALE
+COL_GAP = 5 * SCALE
 
 LIGHT = {"fg": (28, 28, 30, 255)}
 DARK = {"fg": (245, 245, 247, 255)}
@@ -66,7 +69,7 @@ def _load_font(size: int):
         except OSError:
             continue
         try:
-            font.set_variation_by_name("Bold")
+            font.set_variation_by_name("Regular")
         except Exception:
             pass  # 가변 폰트가 아니면(Helvetica 등) 그냥 넘어간다
         return font
@@ -88,55 +91,134 @@ def _is_dark_menu_bar() -> bool:
         return False
 
 
-def _effective_dark() -> bool:
-    """설정(config['theme'])이 light/dark 로 고정돼 있으면 그걸 따르고,
-    auto 면 시스템 다크모드를 따른다."""
+def _theme_mode() -> str:
+    """설정(config['theme']): 'auto' | 'light' | 'dark'."""
     theme = config.load().get("theme", "auto")
-    if theme == "light":
-        return False
-    if theme == "dark":
-        return True
-    return _is_dark_menu_bar()
+    return theme if theme in ("light", "dark") else "auto"
 
 
-def _sparkle_points(cx, cy, r_out, r_in, spikes=8):
-    pts = []
-    for i in range(spikes * 2):
-        angle = math.pi * i / spikes
-        r = r_out if i % 2 == 0 else r_in
-        pts.append((cx + r * math.sin(angle), cy - r * math.cos(angle)))
-    return pts
+# Claude 브랜드 스파클(공식 로고 SVG를 미리 래스터화해 둔 sparkle_source.png)을
+# 실루엣 마스크로 읽어, 라이트/다크 팔레트 색으로 tint 해서 붙인다.
+SPARKLE_ASSET = "sparkle_source.png"
+_sparkle_mask_cache: dict[int, Image.Image] = {}
+
+
+def _asset_path(name: str) -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def _sparkle_mask(size: int) -> Image.Image:
+    """sparkle_source.png(검정 도형 + 알파)를 size×size "L" 모드 알파 마스크로."""
+    cached = _sparkle_mask_cache.get(size)
+    if cached is not None:
+        return cached
+    src = Image.open(_asset_path(SPARKLE_ASSET)).convert("RGBA")
+    mask = src.resize((size, size), Image.LANCZOS).getchannel("A")
+    _sparkle_mask_cache[size] = mask
+    return mask
+
+
+def _paste_sparkle(img: Image.Image, cx: float, cy: float, d: int, fill) -> None:
+    mask = _sparkle_mask(d)
+    tint = Image.new("RGBA", (d, d), fill)
+    tint.putalpha(mask)
+    img.alpha_composite(tint, (round(cx - d / 2), round(cy - d / 2)))
 
 
 def _fmt_pct(pct: int | None) -> str:
     return "--" if pct is None else (f"{pct}%" if pct < 100 else "MAX")
 
 
-def render_pill(session_pct: int | None, weekly_pct: int | None, dark: bool) -> Image.Image:
-    """스파클 글리프 + 5h/7d % 두 칸을 보여주는 아이콘. 배경은 없이(투명) 메뉴바
-    바탕이 그대로 비치고, 글자/글리프 색만 라이트/다크에 맞춰 반전된다."""
-    pal = DARK if dark else LIGHT
+def _render_text_native(txt: str, pt_size: float, rgba) -> Image.Image:
+    """macOS 시스템 폰트 렌더러(Core Text/NSAttributedString)로 직접 그린다.
+    PIL로 SFNS.ttf를 흉내내는 대신, 배터리·시계와 완전히 같은 렌더링
+    파이프라인을 그대로 쓰므로 두께·자간·힌팅이 정확히 일치한다."""
+    import AppKit
+    import Foundation
+
+    r, g, b, a = (c / 255 for c in rgba)
+    color = AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
+    base_font = AppKit.NSFont.systemFontOfSize_weight_(pt_size, AppKit.NSFontWeightBold)
+    # 배터리 잔량 등 다른 메뉴바 수치 표시는 고정폭(tabular) 숫자를 쓴다 - 자릿수가
+    # 바뀌어도 숫자 폭이 들쭉날쭉하지 않고 세로로 가지런히 정렬된다.
+    tabular_desc = base_font.fontDescriptor().fontDescriptorByAddingAttributes_({
+        AppKit.NSFontFeatureSettingsAttribute: [
+            {AppKit.NSFontFeatureTypeIdentifierKey: 6,     # kNumberSpacingType
+             AppKit.NSFontFeatureSelectorIdentifierKey: 0},  # kMonospacedNumbersSelector
+        ],
+    })
+    font = AppKit.NSFont.fontWithDescriptor_size_(tabular_desc, pt_size) or base_font
+    attrs = {AppKit.NSFontAttributeName: font, AppKit.NSForegroundColorAttributeName: color}
+    s = Foundation.NSMutableAttributedString.alloc().initWithString_attributes_(txt, attrs)
+    # 숫자끼리만 자간을 살짝 좁힌다("%" 앞뒤 간격은 그대로 둔다).
+    for i in range(len(txt) - 1):
+        if txt[i].isdigit() and txt[i + 1].isdigit():
+            s.addAttribute_value_range_(AppKit.NSKernAttributeName, -0.6, Foundation.NSMakeRange(i, 1))
+    size = s.size()
+    w, h = max(1, math.ceil(size.width)), max(1, math.ceil(size.height))
+    pw, ph = w * SCALE, h * SCALE
+    rep = AppKit.NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+        None, pw, ph, 8, 4, True, False, AppKit.NSDeviceRGBColorSpace, 0, 32)
+    rep.setSize_((w, h))
+    ctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep)
+    AppKit.NSGraphicsContext.setCurrentContext_(ctx)
+    s.drawAtPoint_((0, 0))
+    AppKit.NSGraphicsContext.setCurrentContext_(None)
+    stride = rep.bytesPerRow()
+    buf = bytes(rep.bitmapData())
+    rows = [buf[y * stride: y * stride + pw * 4] for y in range(ph)]
+    return Image.frombuffer("RGBA", (pw, ph), b"".join(rows), "raw", "RGBA", 0, 1)
+
+
+def _render_text(txt: str, rgba) -> Image.Image:
+    if sys.platform == "darwin":
+        return _render_text_native(txt, 11, rgba)
     font = _load_font(13 * SCALE)
-    t1, t2 = _fmt_pct(session_pct), _fmt_pct(weekly_pct)
-
     probe = ImageDraw.Draw(Image.new("RGBA", (4, 4)))
-    col_w = max(probe.textbbox((0, 0), t1, font=font)[2],
-                probe.textbbox((0, 0), t2, font=font)[2])
+    tb = probe.textbbox((0, 0), txt, font=font)
+    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+    img = Image.new("RGBA", (max(1, tw), max(1, th)), (0, 0, 0, 0))
+    ImageDraw.Draw(img).text((-tb[0], -tb[1]), txt, font=font, fill=rgba)
+    return img
 
-    width = PAD_X * 2 + GLYPH_D + GAP + col_w * 2 + COL_GAP
+
+def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str) -> Image.Image:
+    """스파클 글리프 + 5h/7d % 두 칸을 보여주는 아이콘.
+
+    mode 가 'auto'(기본)면 macOS 진짜 템플릿 이미지(NSImage.isTemplate)로
+    그린다. 배터리·와이파이 같은 다른 메뉴바 아이콘과 똑같이 시스템이
+    라이트/다크 전환은 물론 vibrancy(메뉴바 배경과 블렌딩되는 반투명 톤)까지
+    알아서 처리해준다 - 우리가 직접 고정 색을 칠한 이미지와는 미묘하게
+    "이질적"으로 보이던 문제가 여기서 왔다. mode 를 light/dark 로 수동
+    고정한 경우엔 사용자가 시스템 설정과 다른 색을 명시적으로 강제한
+    것이므로, 그 색을 직접 칠한 일반(non-template) 이미지를 쓴다(이 경우엔
+    자동 vibrancy 가 적용되지 않는다)."""
+    template = sys.platform == "darwin" and mode == "auto"
+    if template:
+        fg = (0, 0, 0, 255)   # 템플릿 이미지는 알파만 보고, RGB는 시스템이 무시한 채 자체 tint
+    else:
+        dark = (mode == "dark") if mode != "auto" else _is_dark_menu_bar()
+        fg = (DARK if dark else LIGHT)["fg"]
+
+    t1, t2 = _fmt_pct(session_pct), _fmt_pct(weekly_pct)
+    img1, img2 = _render_text(t1, fg), _render_text(t2, fg)
+
+    # 두 칸을 같은 폭(가장 넓은 값 기준)으로 맞추면 짧은 값("9%" 등)이 그
+    # 칸 안에서 가운데 정렬되며 오른쪽에 불필요한 여백이 남는다. 각자 실제
+    # 텍스트 폭만큼만 차지하게 해 우측 끝을 값에 딱 붙인다(대신 자릿수가
+    # 바뀌면 아이콘 폭도 그만큼 미세하게 바뀐다).
+    width = PAD_X * 2 + GLYPH_D + GAP + img1.width + COL_GAP + img2.width
     img = Image.new("RGBA", (width, PILL_H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
 
     gcx, gcy = PAD_X + GLYPH_D / 2, PILL_H / 2
-    d.polygon(_sparkle_points(gcx, gcy, GLYPH_D * 0.5, GLYPH_D * 0.22), fill=pal["fg"])
+    _paste_sparkle(img, gcx, gcy, GLYPH_D, fg)
 
     x = PAD_X + GLYPH_D + GAP
-    for txt in (t1, t2):
-        tb = d.textbbox((0, 0), txt, font=font)
-        tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        d.text((x + (col_w - tw) / 2, (PILL_H - th) / 2 - tb[1]),
-               txt, font=font, fill=pal["fg"])
-        x += col_w + COL_GAP
+    for glyph in (img1, img2):
+        img.alpha_composite(glyph, (round(x), round((PILL_H - glyph.height) / 2)))
+        x += glyph.width + COL_GAP
+    img.info["is_template"] = template
     return img
 
 
@@ -161,6 +243,7 @@ if sys.platform == "darwin":
             image = AppKit.NSImage.alloc().initWithData_(data)
             image.setSize_(AppKit.NSMakeSize(
                 self._icon.width / SCALE, self._icon.height / SCALE))
+            image.setTemplate_(bool(self._icon.info.get("is_template", False)))
             self._icon_image = image
             self._status_item.button().setImage_(image)
             self._last_pil_icon = self._icon
@@ -201,11 +284,11 @@ def _apply_status(icon: pystray.Icon | None, s) -> None:
         _state["status"] = s
     if icon is None:
         return
-    dark = _effective_dark()
+    mode = _theme_mode()
     if s.ok:
-        icon.icon = render_pill(s.session.percent, s.weekly.percent, dark)
+        icon.icon = render_pill(s.session.percent, s.weekly.percent, mode)
     else:
-        icon.icon = render_pill(None, None, dark)
+        icon.icon = render_pill(None, None, mode)
     icon.title = _tooltip()
     icon.update_menu()
 
@@ -326,12 +409,19 @@ def _quit(icon, item):
 
 def _worker(icon: pystray.Icon):
     icon.visible = True
+    # 앱을 막 켰을 때는 수동 새로고침과 동일한 기준으로 한 번 강제 확인한다.
+    # passive 루프의 60분 기준(STALE_AFTER)을 그대로 쓰면, 직전에 수동
+    # 새로고침으로 본 실시간 값(디스크에 저장 안 됨)은 재시작과 함께 사라지고
+    # 데스크톱 캐시 파일의 예전 값이 다시 뜨는 것처럼 보인다.
+    _refresh_now(icon)
     while not _stop.is_set():
-        refresh(icon)
         # 데스크톱 캐시 확인은 잦아도 공짜(파일 읽기)다. API 폴백 주기 제한은
         # _fetch_status() 안에서 poll_seconds 로 이미 따로 걸려 있다.
         check = config.load().get("desktop_cache_check", 20)
         _stop.wait(check)
+        if _stop.is_set():
+            return
+        refresh(icon)
 
 
 def main():
@@ -359,7 +449,7 @@ def main():
     )
     icon = WideIcon(
         "claude_usage",
-        icon=render_pill(None, None, _effective_dark()),
+        icon=render_pill(None, None, _theme_mode()),
         title="Claude 사용량 (로딩중…)",
         menu=menu,
     )
