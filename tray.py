@@ -33,6 +33,10 @@ _stop = threading.Event()
 # 동시에 API 를 두들기지 않게 한다.
 _last_fallback = 0.0
 _retry_until = 0.0
+# 마지막으로 화면에 반영한 샘플의 절대 시각(초). 데스크톱 캐시 파일이 아직 새
+# 값을 안 남겼을 때, 수동 새로고침으로 이미 보여준 더 최신 값을 그 오래된
+# 샘플로 되돌리지 않기 위한 기준(_accept 참고).
+_last_sample_ts = 0.0
 
 # ---- 메뉴바 필(pill) 아이콘 렌더링 ----
 # 레티나에서 흐릿하지 않도록 실제 포인트 크기의 배수로 그린 뒤 NSImage 에
@@ -251,32 +255,52 @@ else:
     WideIcon = pystray.Icon
 
 
+def _accept(status, sample_ts: float | None):
+    """sample_ts 가 이미 화면에 반영된 샘플보다 새 것일 때만 통과시킨다.
+
+    데스크톱 캐시 파일은 Claude 데스크톱 앱이 몇 분 주기로만 갱신하므로, 방금
+    수동 새로고침으로 실시간 API 값을 보여준 직후에도 여전히 예전 샘플을
+    담고 있을 수 있다. 그 상태로 passive 워커가 몇 초 뒤 다시 캐시를 읽으면
+    이 함수가 없을 경우 방금 보여준 새 값을 예전 값으로 덮어써 버린다.
+    """
+    global _last_sample_ts
+    if status is None or sample_ts is None or sample_ts < _last_sample_ts:
+        return None
+    _last_sample_ts = sample_ts
+    return status
+
+
 def _fetch_status():
     """데스크톱 캐시 우선, 없거나 오래됐을 때만 API 폴백.
 
     Claude 데스크톱 앱이 켜져 있으면 이미 남기고 있는 로컬 캐시를 읽기만
     하므로 API 호출이 0회다(taskbar.py 와 동일 정책). 캐시가 없거나 오래되면
     (앱 꺼짐) usage_api 로 폴백하되, 폴링 주기·429 Retry-After 를 지킨다.
-    표시할 값이 전혀 없으면 None 을 반환해 refresh() 가 이전 상태를 유지하게 한다.
+    표시할 값이 전혀 없거나 이미 보여준 값보다 오래됐으면 None 을 반환해
+    refresh() 가 이전 상태를 유지하게 한다.
     """
     global _last_fallback, _retry_until
     cached = desktop_cache.read_latest()
+    cached_ts = time.time() - cached[1] if cached is not None else None
+
     if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
-        return cached[0]
+        return _accept(cached[0], cached_ts)
 
     now = time.time()
     poll = config.load()["poll_seconds"]
     if now - _last_fallback < poll or now < _retry_until:
-        return cached[0] if cached is not None else None
+        return _accept(cached[0], cached_ts) if cached is not None else None
 
     _last_fallback = now
     s = api.get_status()
     if s.ok:
-        return s
+        return _accept(s, now)
     if s.retry_after:
         _retry_until = time.time() + s.retry_after
     # API 폴백도 실패했으면 오래된 캐시라도 있는 게 아무 값도 없는 것보다 낫다.
-    return cached[0] if cached is not None else s
+    if cached is not None:
+        return _accept(cached[0], cached_ts)
+    return _accept(s, now)
 
 
 def _apply_status(icon: pystray.Icon | None, s) -> None:
@@ -366,17 +390,23 @@ def _refresh_now(icon):
     사용량은 늘었는데 데스크톱 앱이 아직 파일에 안 썼을 때) 버튼이 무의미해
     보인다.
     """
-    global _retry_until
+    global _retry_until, _last_sample_ts
     cached = desktop_cache.read_latest()
     if cached is not None and cached[1] < MANUAL_FRESH_AFTER:
+        _last_sample_ts = time.time() - cached[1]
         _apply_status(icon, cached[0])
         return
 
     if time.time() < _retry_until:
         return
 
+    now = time.time()
     s = api.get_status()
     if s.ok:
+        # 방금 실시간 API 로 받은 값이므로 지금 이 순간이 샘플 시각이다. 이걸
+        # 기록해 둬야 passive 워커가 몇 초 뒤 아직 안 갱신된(더 오래된) 데스크톱
+        # 캐시로 이 값을 도로 덮어쓰지 않는다.
+        _last_sample_ts = now
         _apply_status(icon, s)
     elif s.retry_after:
         _retry_until = time.time() + s.retry_after
