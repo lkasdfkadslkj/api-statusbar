@@ -44,7 +44,9 @@ Windows 작업표시줄 / macOS 메뉴바에 Claude 5시간 / 주간 사용률�
 
 ## 실행 (macOS)
 
-1. [Releases](../../releases/latest)에서 `ClaudeUsage-macos.zip` 다운로드 후 압축 해제,
+1. [Releases](../../releases)에서 태그가 `macos-v`로 시작하는 최신 릴리즈의
+   `ClaudeUsage-macos.zip` 다운로드 후 압축 해제 (저장소 전체의 "Latest" 배지는
+   Windows용 릴리즈에 붙어 있으므로 `releases/latest`가 아니라 `macos-` 태그를 찾을 것),
    `ClaudeUsage.app`을 Applications 폴더로 옮겨 실행 — 메뉴바에 바로 뜬다(Dock 아이콘 없음).
    최초 실행 시 서명되지 않은 앱 경고가 뜨면 우클릭 → 열기.
 2. 직접 소스에서 실행하고 싶다면:
