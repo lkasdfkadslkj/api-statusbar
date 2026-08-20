@@ -16,7 +16,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
 
 import pystray
 from PIL import Image, ImageDraw, ImageFont
@@ -169,19 +168,6 @@ else:
     WideIcon = pystray.Icon
 
 
-def _fmt_reset(dt: datetime | None) -> str:
-    if dt is None:
-        return "-"
-    now = datetime.now(timezone.utc)
-    delta = dt - now
-    mins = int(delta.total_seconds() // 60)
-    if mins < 0:
-        return "곧"
-    h, m = divmod(mins, 60)
-    when = dt.astimezone().strftime("%H:%M")
-    return f"{h}h{m:02d}m 후 ({when})" if h else f"{m}m 후 ({when})"
-
-
 def _fetch_status():
     """데스크톱 캐시 우선, 없거나 오래됐을 때만 API 폴백.
 
@@ -210,20 +196,25 @@ def _fetch_status():
     return cached[0] if cached is not None else s
 
 
+def _apply_status(icon: pystray.Icon | None, s) -> None:
+    with _lock:
+        _state["status"] = s
+    if icon is None:
+        return
+    dark = _effective_dark()
+    if s.ok:
+        icon.icon = render_pill(s.session.percent, s.weekly.percent, dark)
+    else:
+        icon.icon = render_pill(None, None, dark)
+    icon.title = _tooltip()
+    icon.update_menu()
+
+
 def refresh(icon: pystray.Icon | None = None):
     s = _fetch_status()
     if s is None:
         return
-    with _lock:
-        _state["status"] = s
-    if icon is not None:
-        dark = _effective_dark()
-        if s.ok:
-            icon.icon = render_pill(s.session.percent, s.weekly.percent, dark)
-        else:
-            icon.icon = render_pill(None, None, dark)
-        icon.title = _tooltip()
-        icon.update_menu()
+    _apply_status(icon, s)
 
 
 def _tooltip() -> str:
@@ -235,8 +226,8 @@ def _tooltip() -> str:
         return f"Claude 사용량\n오류: {s.error}"
     return (
         "Claude 사용량 (Pro)\n"
-        f"5시간:  {s.session.percent}%   리셋 {_fmt_reset(s.session.resets_at)}\n"
-        f"주간:   {s.weekly.percent}%   리셋 {_fmt_reset(s.weekly.resets_at)}\n"
+        f"5시간:  {s.session.percent}%\n"
+        f"주간:   {s.weekly.percent}%\n"
         f"크레딧: ${s.credit_used:.2f} / ${s.credit_limit:.0f}"
     )
 
@@ -247,7 +238,7 @@ def _mi_session(_):
         s = _state["status"]
     if not s or not s.ok:
         return "5시간: -"
-    return f"5시간 제한: {s.session.percent}%   {_fmt_reset(s.session.resets_at)}"
+    return f"5시간 제한: {s.session.percent}%"
 
 
 def _mi_weekly(_):
@@ -255,7 +246,7 @@ def _mi_weekly(_):
         s = _state["status"]
     if not s or not s.ok:
         return "주간: -"
-    return f"주간·전체: {s.weekly.percent}%   {_fmt_reset(s.weekly.resets_at)}"
+    return f"주간·전체: {s.weekly.percent}%"
 
 
 def _mi_credit(_):
@@ -277,8 +268,39 @@ def _open_config(icon, item):
         subprocess.Popen(["notepad.exe", str(p)])
 
 
+MANUAL_FRESH_AFTER = 120  # 수동 새로고침에서 "캐시가 신선하다"고 볼 기준(초)
+
+
+def _refresh_now(icon):
+    """수동 새로고침. 캐시가 아주 최근(2분 이내) 샘플이면 그걸 쓰고, 그보다
+    오래됐으면(=데스크톱 앱이 아직 새 샘플을 안 남겼으면) 실시간 API 를
+    바로 호출한다. 사용자가 명시적으로 누른 클릭이므로 poll_seconds 주기
+    제한은 무시하고 429 쿨다운만 지킨다. 결과 알림(팝업)은 띄우지 않고
+    아이콘·메뉴 값 갱신으로만 조용히 반영한다.
+
+    passive 워커의 STALE_AFTER(60분)보다 훨씬 짧게 잡은 이유: "새로고침"을
+    눌렀는데 캐시가 신선하다는 이유로 옛날 값을 그대로 보여주면(예: 실제
+    사용량은 늘었는데 데스크톱 앱이 아직 파일에 안 썼을 때) 버튼이 무의미해
+    보인다.
+    """
+    global _retry_until
+    cached = desktop_cache.read_latest()
+    if cached is not None and cached[1] < MANUAL_FRESH_AFTER:
+        _apply_status(icon, cached[0])
+        return
+
+    if time.time() < _retry_until:
+        return
+
+    s = api.get_status()
+    if s.ok:
+        _apply_status(icon, s)
+    elif s.retry_after:
+        _retry_until = time.time() + s.retry_after
+
+
 def _do_refresh(icon, item):
-    threading.Thread(target=refresh, args=(icon,), daemon=True).start()
+    threading.Thread(target=_refresh_now, args=(icon,), daemon=True).start()
 
 
 def _set_theme(name: str):

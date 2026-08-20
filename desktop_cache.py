@@ -20,7 +20,6 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from usage_api import Limit, Status
@@ -96,7 +95,11 @@ def _sev(pct: int | None) -> str:
 def read_latest() -> tuple[Status, float] | None:
     """(Status, 샘플 나이(초)) 반환. 파일 없거나 파싱 실패면 None.
 
-    resets_at 은 이 파일에 없으므로 5h는 다음 정시, 7d는 제공하지 않음(None).
+    이 파일엔 fh/sd 퍼센트만 있고 리셋 시각이 없다. 과거엔 "다음 5시간
+    정시"로 근사했지만 실제 5시간 창은 세션 시작 시점 기준 롤링이라
+    최대 1시간 반 넘게 틀렸다(실측). 잘못된 값을 보여주느니 5h/7d 둘 다
+    resets_at=None 으로 두고, 정확한 값이 필요하면 usage_api.py(서버가
+    직접 알려주는 진짜 resets_at)를 쓴다.
     """
     last = None
     try:
@@ -132,16 +135,7 @@ def read_latest() -> tuple[Status, float] | None:
         return None
     age = time.time() - ts_s
 
-    # 5h 리셋 시각은 이 파일에 없다: 관측 시각 기준 다음 5시간 정시로 근사.
-    obs = datetime.fromtimestamp(ts_s, tz=timezone.utc)
-    next_reset = obs.replace(minute=0, second=0, microsecond=0)
-    while next_reset <= obs:
-        next_reset += timedelta(hours=1)
-    # 5시간 배수 정시로 맞춤(대략적 근사, 실제 창 경계와 다를 수 있음)
-    hours_to_add = (5 - next_reset.hour % 5) % 5
-    session_reset = next_reset + timedelta(hours=hours_to_add)
-
-    session = Limit(fh, _sev(fh), session_reset, True)
+    session = Limit(fh, _sev(fh), None, True)
     weekly = Limit(sd, _sev(sd), None, False)
     return Status(session, weekly, 0.0, 0.0, ok=True), age
 

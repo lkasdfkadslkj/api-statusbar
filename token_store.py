@@ -18,6 +18,9 @@ Claude Code 본체의 몫이고, rotating refresh 토큰을 우리가 덮어쓰�
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -28,6 +31,9 @@ from pathlib import Path
 import config
 
 CRED_PATH = Path.home() / ".claude" / ".credentials.json"
+# macOS의 npm/네이티브 설치판 claude CLI는 파일 대신 키체인에 토큰을 남긴다
+# (실측: claude auth login 직후에도 CRED_PATH 는 끝내 생기지 않음).
+KEYCHAIN_SERVICE = "Claude Code-credentials"
 # claude-code 2.1.219 번들에 박혀 있는 프로덕션 OAuth 설정과 동일.
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -72,6 +78,32 @@ def _norm(access, refresh, expires_ms) -> dict | None:
 
 def _from_credentials() -> dict | None:
     d = _read_json(CRED_PATH)
+    if not isinstance(d, dict):
+        return None
+    o = d.get("claudeAiOauth") or d.get("claude_ai_oauth")
+    if not isinstance(o, dict):
+        return None
+    return _norm(o.get("accessToken") or o.get("access_token"),
+                 o.get("refreshToken") or o.get("refresh_token"),
+                 o.get("expiresAt") or o.get("expires_at"))
+
+
+def _from_keychain() -> dict | None:
+    """macOS 키체인의 "Claude Code-credentials" 항목. 계정 소유자만 읽을 수
+    있고(최초 접근 시 macOS 가 승인 팝업을 띄울 수 있음), 다른 플랫폼에선
+    시도하지 않는다."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
+             "-a", os.environ.get("USER", ""), "-w"],
+            capture_output=True, text=True, timeout=5)
+        if out.returncode != 0:
+            return None
+        d = json.loads(out.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
     if not isinstance(d, dict):
         return None
     o = d.get("claudeAiOauth") or d.get("claude_ai_oauth")
@@ -160,17 +192,20 @@ def get_access_token(force_refresh: bool = False) -> str:
     with _lock:
         cache = _from_cache()
         cred = _from_credentials()
+        keychain = _from_keychain()
+        sources = (cred, keychain, cache)
         if not force_refresh:
-            # 본체가 파일을 갱신했다면 그쪽이 최신이므로 만료가 늦은 쪽을 먼저 본다.
-            for tok in sorted((t for t in (cred, cache) if t),
+            # 본체가 파일/키체인을 갱신했다면 그쪽이 최신이므로 만료가 늦은
+            # 쪽을 먼저 본다.
+            for tok in sorted((t for t in sources if t),
                               key=lambda t: t["expiresAt"], reverse=True):
                 if _usable(tok):
                     return tok["accessToken"]
         # refresh 토큰도 만료가 늦은(=최근 발급된) 쪽부터 시도한다. 회전된 뒤라면
-        # 파일 쪽 토큰은 이미 죽어 있으므로 캐시 쪽이 먼저 와야 한다.
-        cands = [t for t in (cred, cache) if t and t["refreshToken"]]
+        # 파일/키체인 쪽 토큰은 이미 죽어 있으므로 캐시 쪽이 먼저 와야 한다.
+        cands = [t for t in sources if t and t["refreshToken"]]
         if not cands:
-            raise AuthError("credentials.json 에서 토큰을 찾지 못함 · claude 로그인 필요")
+            raise AuthError("credentials.json/키체인에서 토큰을 찾지 못함 · claude 로그인 필요")
         cands.sort(key=lambda t: t["expiresAt"], reverse=True)
         seen, last_err = set(), None
         for tok in cands:
@@ -187,6 +222,7 @@ def get_access_token(force_refresh: bool = False) -> str:
 
 if __name__ == "__main__":
     for name, tok in (("credentials.json", _from_credentials()),
+                      ("키체인(macOS)", _from_keychain()),
                       ("token_cache.json", _from_cache())):
         if tok is None:
             print(f"{name:20s} 없음")
