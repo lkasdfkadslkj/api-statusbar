@@ -10,72 +10,163 @@ macOS는 pystray가 pyobjc(AppKit)를 통해 NSStatusItem을 그린다.
 """
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 
 import pystray
 from PIL import Image, ImageDraw, ImageFont
 
 import config
+import desktop_cache
 import usage_api as api
-
-ICON_SIZE = 128
 
 _state: dict = {"status": None}   # usage_api.Status
 _lock = threading.Lock()
 _stop = threading.Event()
 
-GREEN = (60, 150, 90)
-ORANGE = (210, 140, 40)
-RED = (200, 60, 60)
-GREY = (90, 96, 110)
+# 데스크톱 캐시 우선, 오래됐을 때만 API 폴백(taskbar.py 와 동일한 정책).
+# 폴백 주기 제한과 429 쿨다운은 모듈 전역으로 공유해 워커/수동 새로고침이
+# 동시에 API 를 두들기지 않게 한다.
+_last_fallback = 0.0
+_retry_until = 0.0
+
+# ---- 메뉴바 필(pill) 아이콘 렌더링 ----
+# 레티나에서 흐릿하지 않도록 실제 포인트 크기의 3배로 그린 뒤 NSImage 에
+# setSize_ 로 포인트 크기를 되돌려 알려준다(WideIcon._assert_image 참고).
+SCALE = 3
+PILL_H_PT = 16
+PILL_H = PILL_H_PT * SCALE
+PAD_X = 0
+GLYPH_D = 14 * SCALE
+GAP = 1 * SCALE
+COL_GAP = 2 * SCALE
+
+LIGHT = {"fg": (28, 28, 30, 255)}
+DARK = {"fg": (245, 245, 247, 255)}
 
 
 FONT_CANDIDATES = (
     ("segoeui.ttf", "arial.ttf")
     if sys.platform != "darwin"
-    else ("/System/Library/Fonts/SFNSText.ttf", "/System/Library/Fonts/Helvetica.ttc")
+    # SFNS.ttf = 현재 macOS 메뉴바(시계 등)가 실제로 쓰는 San Francisco 가변 폰트.
+    # 구버전 macOS 대비 SFNSText.ttf(과거 파일명)도 후보에 남겨둔다.
+    else ("/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/SFNSText.ttf",
+          "/System/Library/Fonts/Helvetica.ttc")
 ) + ("DejaVuSans.ttf",)
 
 
 def _load_font(size: int):
     for name in FONT_CANDIDATES:
         try:
-            return ImageFont.truetype(name, size)
+            font = ImageFont.truetype(name, size)
         except OSError:
             continue
+        try:
+            font.set_variation_by_name("Bold")
+        except Exception:
+            pass  # 가변 폰트가 아니면(Helvetica 등) 그냥 넘어간다
+        return font
     return ImageFont.load_default()
 
 
-def _color(pct: int | None, severity: str, crit: int) -> tuple[int, int, int]:
-    if pct is None:
-        return GREY
-    if pct >= crit or severity in ("severe", "critical", "exceeded"):
-        return RED
-    if severity == "warning" or pct >= 75:
-        return ORANGE
-    return GREEN
+def _is_dark_menu_bar() -> bool:
+    """현재 macOS 메뉴바가 다크 모드인지. macOS는 Mojave 이후 메뉴바만 따로
+    테마를 두지 않고 시스템 전역 외관을 그대로 쓰므로, 전역 설정값 하나만
+    보면 충분하다. 조회 실패 시(비-macOS, 명령 없음 등) 라이트로 간주."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        out = subprocess.run(
+            ["defaults", "read", "-g", "AppleInterfaceStyle"],
+            capture_output=True, text=True, timeout=2)
+        return out.stdout.strip() == "Dark"
+    except Exception:
+        return False
 
 
-def render_icon(pct: int | None, color: tuple[int, int, int]) -> Image.Image:
-    img = Image.new("RGBA", (ICON_SIZE, ICON_SIZE), (0, 0, 0, 0))
+def _effective_dark() -> bool:
+    """설정(config['theme'])이 light/dark 로 고정돼 있으면 그걸 따르고,
+    auto 면 시스템 다크모드를 따른다."""
+    theme = config.load().get("theme", "auto")
+    if theme == "light":
+        return False
+    if theme == "dark":
+        return True
+    return _is_dark_menu_bar()
+
+
+def _sparkle_points(cx, cy, r_out, r_in, spikes=8):
+    pts = []
+    for i in range(spikes * 2):
+        angle = math.pi * i / spikes
+        r = r_out if i % 2 == 0 else r_in
+        pts.append((cx + r * math.sin(angle), cy - r * math.cos(angle)))
+    return pts
+
+
+def _fmt_pct(pct: int | None) -> str:
+    return "--" if pct is None else (f"{pct}%" if pct < 100 else "MAX")
+
+
+def render_pill(session_pct: int | None, weekly_pct: int | None, dark: bool) -> Image.Image:
+    """스파클 글리프 + 5h/7d % 두 칸을 보여주는 아이콘. 배경은 없이(투명) 메뉴바
+    바탕이 그대로 비치고, 글자/글리프 색만 라이트/다크에 맞춰 반전된다."""
+    pal = DARK if dark else LIGHT
+    font = _load_font(13 * SCALE)
+    t1, t2 = _fmt_pct(session_pct), _fmt_pct(weekly_pct)
+
+    probe = ImageDraw.Draw(Image.new("RGBA", (4, 4)))
+    col_w = max(probe.textbbox((0, 0), t1, font=font)[2],
+                probe.textbbox((0, 0), t2, font=font)[2])
+
+    width = PAD_X * 2 + GLYPH_D + GAP + col_w * 2 + COL_GAP
+    img = Image.new("RGBA", (width, PILL_H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle([4, 4, ICON_SIZE - 4, ICON_SIZE - 4], radius=24, fill=color)
-    if pct is None:
-        label, fsize = "…", 60
-    elif pct >= 100:
-        label, fsize = "MAX", 46
-    else:
-        label, fsize = str(pct), 68
-    font = _load_font(fsize)
-    box = d.textbbox((0, 0), label, font=font)
-    w, h = box[2] - box[0], box[3] - box[1]
-    d.text(((ICON_SIZE - w) / 2 - box[0], (ICON_SIZE - h) / 2 - box[1]),
-           label, font=font, fill=(255, 255, 255, 255))
+
+    gcx, gcy = PAD_X + GLYPH_D / 2, PILL_H / 2
+    d.polygon(_sparkle_points(gcx, gcy, GLYPH_D * 0.5, GLYPH_D * 0.22), fill=pal["fg"])
+
+    x = PAD_X + GLYPH_D + GAP
+    for txt in (t1, t2):
+        tb = d.textbbox((0, 0), txt, font=font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        d.text((x + (col_w - tw) / 2, (PILL_H - th) / 2 - tb[1]),
+               txt, font=font, fill=pal["fg"])
+        x += col_w + COL_GAP
     return img
+
+
+if sys.platform == "darwin":
+    import io as _io
+
+    import AppKit
+    import Foundation
+
+    class WideIcon(pystray.Icon):
+        """pystray 의 macOS 백엔드는 아이콘을 메뉴바 두께에 맞춰 정사각형으로
+        강제 리사이즈한다(_darwin.Icon._assert_image). 우리 필 아이콘은 가로가
+        긴 형태라 그 로직을 우회해 원본 비율 그대로 표시한다."""
+
+        def _assert_image(self):
+            if (getattr(self, "_last_pil_icon", None) is self._icon
+                    and self._icon_image is not None):
+                return
+            b = _io.BytesIO()
+            self._icon.save(b, "png")
+            data = Foundation.NSData(b.getvalue())
+            image = AppKit.NSImage.alloc().initWithData_(data)
+            image.setSize_(AppKit.NSMakeSize(
+                self._icon.width / SCALE, self._icon.height / SCALE))
+            self._icon_image = image
+            self._status_item.button().setImage_(image)
+            self._last_pil_icon = self._icon
+else:
+    WideIcon = pystray.Icon
 
 
 def _fmt_reset(dt: datetime | None) -> str:
@@ -91,31 +182,46 @@ def _fmt_reset(dt: datetime | None) -> str:
     return f"{h}h{m:02d}m 후 ({when})" if h else f"{m}m 후 ({when})"
 
 
-def _primary_pct(s) -> tuple[int | None, str]:
-    """아이콘에 표시할 (percent, severity)."""
-    cfg = config.load()
-    mode = cfg.get("primary", "session")
-    if mode == "weekly":
-        return s.weekly.percent, s.weekly.severity
-    if mode == "max":
-        sp = s.session.percent or 0
-        wp = s.weekly.percent or 0
-        return (s.session if sp >= wp else s.weekly).percent, \
-               (s.session if sp >= wp else s.weekly).severity
-    return s.session.percent, s.session.severity
+def _fetch_status():
+    """데스크톱 캐시 우선, 없거나 오래됐을 때만 API 폴백.
+
+    Claude 데스크톱 앱이 켜져 있으면 이미 남기고 있는 로컬 캐시를 읽기만
+    하므로 API 호출이 0회다(taskbar.py 와 동일 정책). 캐시가 없거나 오래되면
+    (앱 꺼짐) usage_api 로 폴백하되, 폴링 주기·429 Retry-After 를 지킨다.
+    표시할 값이 전혀 없으면 None 을 반환해 refresh() 가 이전 상태를 유지하게 한다.
+    """
+    global _last_fallback, _retry_until
+    cached = desktop_cache.read_latest()
+    if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
+        return cached[0]
+
+    now = time.time()
+    poll = config.load()["poll_seconds"]
+    if now - _last_fallback < poll or now < _retry_until:
+        return cached[0] if cached is not None else None
+
+    _last_fallback = now
+    s = api.get_status()
+    if s.ok:
+        return s
+    if s.retry_after:
+        _retry_until = time.time() + s.retry_after
+    # API 폴백도 실패했으면 오래된 캐시라도 있는 게 아무 값도 없는 것보다 낫다.
+    return cached[0] if cached is not None else s
 
 
 def refresh(icon: pystray.Icon | None = None):
-    s = api.get_status()
+    s = _fetch_status()
+    if s is None:
+        return
     with _lock:
         _state["status"] = s
     if icon is not None:
-        cfg = config.load()
+        dark = _effective_dark()
         if s.ok:
-            pct, sev = _primary_pct(s)
-            icon.icon = render_icon(pct, _color(pct, sev, cfg["crit_pct"]))
+            icon.icon = render_pill(s.session.percent, s.weekly.percent, dark)
         else:
-            icon.icon = render_icon(None, GREY)
+            icon.icon = render_pill(None, None, dark)
         icon.title = _tooltip()
         icon.update_menu()
 
@@ -175,6 +281,22 @@ def _do_refresh(icon, item):
     threading.Thread(target=refresh, args=(icon,), daemon=True).start()
 
 
+def _set_theme(name: str):
+    def handler(icon, item):
+        cfg = config.load()
+        cfg["theme"] = name
+        config.save(cfg)
+        refresh(icon)          # 아이콘 색상 즉시 반영
+        icon.update_menu()     # 체크 표시 즉시 반영
+    return handler
+
+
+def _theme_checked(name: str):
+    def checked(item):
+        return config.load().get("theme", "auto") == name
+    return checked
+
+
 def _quit(icon, item):
     _stop.set()
     icon.stop()
@@ -184,23 +306,38 @@ def _worker(icon: pystray.Icon):
     icon.visible = True
     while not _stop.is_set():
         refresh(icon)
-        _stop.wait(config.load()["poll_seconds"])
+        # 데스크톱 캐시 확인은 잦아도 공짜(파일 읽기)다. API 폴백 주기 제한은
+        # _fetch_status() 안에서 poll_seconds 로 이미 따로 걸려 있다.
+        check = config.load().get("desktop_cache_check", 20)
+        _stop.wait(check)
 
 
 def main():
     config.ensure_file()
+    theme_menu = pystray.Menu(
+        pystray.MenuItem("자동(시스템 설정 따름)", _set_theme("auto"),
+                         checked=_theme_checked("auto"), radio=True),
+        pystray.MenuItem("라이트", _set_theme("light"),
+                         checked=_theme_checked("light"), radio=True),
+        pystray.MenuItem("다크", _set_theme("dark"),
+                         checked=_theme_checked("dark"), radio=True),
+    )
     menu = pystray.Menu(
-        pystray.MenuItem(_mi_session, None, enabled=False),
-        pystray.MenuItem(_mi_weekly, None, enabled=False),
-        pystray.MenuItem(_mi_credit, None, enabled=False),
+        # 순수 정보 표시용 줄이라 클릭 액션은 없지만(action=None → no-op),
+        # enabled=False 로 두면 macOS 가 비활성(회색) 스타일로 그려서 일부러
+        # enabled=True 로 흰 글씨를 유지한다.
+        pystray.MenuItem(_mi_session, None, enabled=True),
+        pystray.MenuItem(_mi_weekly, None, enabled=True),
+        pystray.MenuItem(_mi_credit, None, enabled=True),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("테마", theme_menu),
         pystray.MenuItem("지금 새로고침", _do_refresh),
         pystray.MenuItem("설정 파일 열기", _open_config),
         pystray.MenuItem("종료", _quit),
     )
-    icon = pystray.Icon(
+    icon = WideIcon(
         "claude_usage",
-        icon=render_icon(None, GREY),
+        icon=render_pill(None, None, _effective_dark()),
         title="Claude 사용량 (로딩중…)",
         menu=menu,
     )

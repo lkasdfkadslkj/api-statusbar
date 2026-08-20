@@ -18,6 +18,7 @@ DEFAULTS = {
     "poll_seconds": 900,        # 폴백(엔드포인트) 조회 주기(초)=15분. 최소 600 권장
     "primary": "session",     # (트레이용) 아이콘에 표시할 값: session | weekly | max
     "crit_pct": 95,           # 이 % 이상이면 severity 무관 빨강
+    "theme": "auto",          # 메뉴바 필 아이콘 색상: auto(시스템 따름) | light | dark
     # 위젯(widget.py) 전용
     "widget_x": 80,           # 위젯 창 위치 x
     "widget_y": 80,           # 위젯 창 위치 y
