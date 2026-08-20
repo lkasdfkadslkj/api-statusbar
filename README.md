@@ -6,9 +6,11 @@ Windows 작업표시줄 / macOS 메뉴바에 Claude 5시간 / 주간 사용률�
 > 버전은 `windows` 브랜치를 참고.
 
 ```
-Claude 5h [====      ] 30%
-Claude 7d [==        ]  4%
+✳ 15%  2%
 ```
+
+메뉴바 배경색에 맞춰 아이콘 색이 자동(또는 수동)으로 반전되는 투명 배경 아이콘. 좌측부터
+스파클 글리프, 5시간 사용률, 주간 사용률.
 
 ## 특징
 
@@ -42,19 +44,21 @@ Claude 7d [==        ]  4%
 
 ## 실행 (macOS)
 
-1. 의존성 설치 후 직접 실행
+1. [Releases](../../releases/latest)에서 `ClaudeUsage-macos.zip` 다운로드 후 압축 해제,
+   `ClaudeUsage.app`을 Applications 폴더로 옮겨 실행 — 메뉴바에 바로 뜬다(Dock 아이콘 없음).
+   최초 실행 시 서명되지 않은 앱 경고가 뜨면 우클릭 → 열기.
+2. 직접 소스에서 실행하고 싶다면:
    ```bash
    pip install -r requirements.txt
    python tray.py
    ```
-2. 메뉴바에 아이콘이 뜬다. 클릭 시 5시간/주간 사용률·크레딧 메뉴, 새로고침·설정
-   파일 열기·종료 항목 확인 가능.
-3. 상시 배포용 `.app` 번들이 필요하면 PyInstaller로 빌드:
+3. `.app` 번들을 직접 빌드하려면 저장소에 포함된 스펙 파일([ClaudeUsage.spec](ClaudeUsage.spec))을
+   사용한다 — `Info.plist`에 `LSUIElement: 1`이 이미 설정돼 있어 Dock 아이콘 없이
+   메뉴바에만 표시된다:
    ```bash
-   pyinstaller --windowed --name ClaudeUsage tray.py
+   pyinstaller ClaudeUsage.spec
    ```
-   Dock에 아이콘이 뜨지 않고 메뉴바에만 표시되게 하려면 빌드 결과물의
-   `Info.plist`에 `LSUIElement: 1`을 추가한다.
+   결과물은 `dist/ClaudeUsage.app`.
 
 설정 파일은 `~/Library/Application Support/claude-usage-tray/config.json`
 (폴링 주기, 경고 임계값 등 조정 가능).
