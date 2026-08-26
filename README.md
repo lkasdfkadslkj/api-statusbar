@@ -1,8 +1,10 @@
 # api-statusbar
 
-Claude Code 사용량을 항상 보이는 곳(작업표시줄 / 메뉴바)에 실시간으로 보여주는 위젯.
-운영체제별로 구현이 완전히 달라서 브랜치를 분리해 관리한다. 이 브랜치(`master`)는
-코드가 없는 안내용 브랜치이고, 실제 코드와 실행 파일은 아래 두 브랜치에 있다.
+Claude 구독 플랜(Pro/Max)의 5시간 / 주간 세션 사용량을 항상 보이는 곳
+(작업표시줄 / 메뉴바)에 실시간으로 보여주는 위젯. Claude Code CLI, 데스크톱 앱,
+웹 채팅을 가리지 않는 계정 전체 사용량이다. 운영체제별로 구현이 완전히 달라서
+브랜치를 분리해 관리한다. 이 브랜치(`master`)는 코드가 없는 안내용 브랜치이고,
+실제 코드와 실행 파일은 아래 두 브랜치에 있다.
 
 ## Windows
 
@@ -27,7 +29,7 @@ Claude 7d [==        ]  4%
 
 - 코드: [`macos` 브랜치](../../tree/macos)
 - 실행 파일: [Releases](../../releases)에서 태그가 `macos-v`로 시작하는 최신 릴리즈의
-  `ClaudeUsage-macos.zip` 다운로드 (예: [macos-v1.1.0](../../releases/tag/macos-v1.1.0))
+  `ClaudeUsage-macos.zip` 다운로드 (예: [macos-v1.1.1](../../releases/tag/macos-v1.1.1))
 
 ## 공통
 
