@@ -1,9 +1,6 @@
 # api-statusbar
 
-Windows 작업표시줄 / macOS 메뉴바에 Claude 5시간 / 주간 사용률을 실시간으로 표시하는 위젯.
-
-> 이 브랜치(`macos`)는 macOS 메뉴바 트레이 아이콘 버전이다. Windows 작업표시줄 오버레이
-> 버전은 `windows` 브랜치를 참고.
+macOS 메뉴바에 Claude 5시간 / 주간 사용률을 실시간으로 표시하는 위젯.
 
 ```
 ✳ 15%  2%
@@ -18,18 +15,15 @@ Windows 작업표시줄 / macOS 메뉴바에 Claude 5시간 / 주간 사용률�
   `console.anthropic.com`의 API 크레딧이 아니라, Claude Code CLI·Claude 앱이 쓰는
   구독 플랜의 5시간/주간 세션 한도(`/usage` 화면과 동일한 값)를 그대로 보여준다.
 - **API 호출 없이 동작.** Claude 데스크톱 앱이 실행 중이면 이미 로컬에 남기고 있는
-  사용량 캐시(Windows `%APPDATA%\Claude\plan-usage-history.json`, macOS
-  `~/Library/Application Support/Claude/plan-usage-history.json`, 5분 주기 자동 갱신)를
-  읽기만 한다. 별도로 서버에 요청을 보내지 않으므로 rate limit에 걸릴 일이 없다.
+  사용량 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`,
+  5분 주기 자동 갱신)를 읽기만 한다. 별도로 서버에 요청을 보내지 않으므로 rate
+  limit에 걸릴 일이 없다.
 - **캐시가 없을 때만 안전하게 폴백.** 데스크톱 앱이 꺼져 있어 캐시가 오래되면
-  (기본 20분) 그때만 공식 OAuth usage 엔드포인트를 직접 조회한다. 이 경우도
+  (기본 60분) 그때만 공식 OAuth usage 엔드포인트를 직접 조회한다. 이 경우도
   429 응답의 `Retry-After`를 그대로 준수해 재시도하므로 계정에 벌칙이 걸리지 않는다.
 - **별도 로그인 불필요.** 이미 로그인된 Claude Code CLI(`~/.claude/.credentials.json`)의
   자격증명을 재사용한다. 토큰을 별도로 저장·외부 전송하지 않는다.
-- Windows는 Win11에서 사라진 작업표시줄 툴바(Deskband) API 대신, 자체 topmost 오버레이
-  창을 작업표시줄 시계 왼쪽 좌표에 실시간으로 추적해 붙이는 방식으로 렌더링한다
-  (`windows` 브랜치, [taskbar.py](taskbar.py)).
-- macOS는 오버레이 없이 pystray(pyobjc/AppKit)로 진짜 메뉴바 아이콘(NSStatusItem)을
+- 오버레이 없이 pystray(pyobjc/AppKit)로 진짜 메뉴바 아이콘(NSStatusItem)을
   띄운다 ([tray.py](tray.py)).
 
 ## 사용 전 준비
@@ -46,7 +40,7 @@ Windows 작업표시줄 / macOS 메뉴바에 Claude 5시간 / 주간 사용률�
 
 1. [Releases](../../releases)에서 태그가 `macos-v`로 시작하는 최신 릴리즈의
    `ClaudeUsage-macos.zip` 다운로드 후 압축 해제 (저장소 전체의 "Latest" 배지는
-   Windows용 릴리즈에 붙어 있으므로 `releases/latest`가 아니라 `macos-` 태그를 찾을 것),
+   이 브랜치용이 아니므로 `releases/latest`가 아니라 `macos-` 태그를 찾을 것),
    `ClaudeUsage.app`을 Applications 폴더로 옮겨 실행 — 메뉴바에 바로 뜬다(Dock 아이콘 없음).
    최초 실행 시 서명되지 않은 앱 경고가 뜨면 우클릭 → 열기.
 2. 직접 소스에서 실행하고 싶다면:
