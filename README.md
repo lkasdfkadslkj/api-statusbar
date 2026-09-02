@@ -11,7 +11,9 @@ macOS 메뉴바에 **Claude & Gemini**의 5시간 / 주간 사용률을 실시�
 
 ## 특징
 
-- **Claude & Gemini 멀티 모델 지원**: 트레이 우클릭 메뉴의 **"모델 선택"** 탭에서 Claude와 Gemini를 자유롭게 전환 가능.
+- **Claude & Gemini 멀티 모델 지원**: 
+  - **아이콘 더블클릭**: 상단 메뉴바 아이콘을 더블클릭하면 `Claude ↔ Gemini`가 즉시 전환됩니다 (1회 클릭 시 상세 메뉴 표시).
+  - 트레이 메뉴의 **"모델 선택"** 탭에서도 언제든 전환 가능.
 - **Claude 플랜 사용량 추적**:
   - Pro / Max 구독자 사용 가능 (`/usage` 화면과 동일한 5시간/주간 사용률).
   - Claude 데스크톱 앱이 실행 중이면 로컬 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`)를 읽어 API 호출 없이 0회 요청으로 동작.
