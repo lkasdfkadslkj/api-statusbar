@@ -30,6 +30,10 @@ _state: dict = {"status": None}   # usage_api.Status | gemini_api.Status
 _lock = threading.Lock()
 _stop = threading.Event()
 
+# 서비스별 최신 상태 및 샘플 시각 독립 보관 (모델 전환 시 과거 캐시로 되돌아가는 현상 방지)
+_service_status: dict[str, any] = {"claude": None, "gemini": None}
+_service_sample_ts: dict[str, float] = {"claude": 0.0, "gemini": 0.0}
+
 # 데스크톱 캐시 우선, 오래됐을 때만 API 폴백(taskbar.py 와 동일한 정책).
 # 폴백 주기 제한과 429 쿨다운은 모듈 전역으로 공유해 워커/수동 새로고침이
 # 동시에 API 를 두들기지 않게 한다.
@@ -38,9 +42,6 @@ _retry_until = 0.0
 # Gemini 연결 실패 시 점진적 백오프 (불필요한 ps -A/lsof 반복 방지)
 _gemini_retry_until = 0.0
 _gemini_backoff = 10.0
-# 마지막으로 화면에 반영한 샘플의 절대 시각(초). 데스크톱 캐시 파일이 아직 새
-# 값을 안 남겼을 때, 수동 새로고침으로 이미 보여준 더 최신 값을 그 오래된
-# 샘플로 되돌리지 않기 위한 기준(_accept 참고).
 _last_sample_ts = 0.0
 
 # ---- 메뉴바 필(pill) 아이콘 렌더링 ----
@@ -342,17 +343,17 @@ else:
 
 
 def _accept(status, sample_ts: float | None):
-    """sample_ts 가 이미 화면에 반영된 샘플보다 새 것일 때만 통과시킨다.
-
-    데스크톱 캐시 파일은 Claude 데스크톱 앱이 몇 분 주기로만 갱신하므로, 방금
-    수동 새로고침으로 실시간 API 값을 보여준 직후에도 여전히 예전 샘플을
-    담고 있을 수 있다. 그 상태로 passive 워커가 몇 초 뒤 다시 캐시를 읽으면
-    이 함수가 없을 경우 방금 보여준 새 값을 예전 값으로 덮어써 버린다.
-    """
-    global _last_sample_ts
-    if status is None or sample_ts is None or sample_ts < _last_sample_ts:
+    """sample_ts 가 현재 서비스의 마지막 샘플보다 새 것일 때만 통과시킨다."""
+    if status is None or sample_ts is None:
         return None
-    _last_sample_ts = sample_ts
+    service = _current_service()
+    last_ts = _service_sample_ts.get(service, 0.0)
+    if sample_ts < last_ts:
+        return None
+    _service_sample_ts[service] = sample_ts
+    if status.ok:
+        with _lock:
+            _service_status[service] = status
     return status
 
 
@@ -368,7 +369,7 @@ def _fetch_status():
             if cached is not None:
                 return _accept(cached[0], now - cached[1])
             with _lock:
-                prev = _state.get("status")
+                prev = _service_status.get("gemini")
             if prev is not None and prev.ok:
                 return None
 
@@ -387,7 +388,7 @@ def _fetch_status():
         if cached is not None:
             return _accept(cached[0], now - cached[1])
         with _lock:
-            prev = _state.get("status")
+            prev = _service_status.get("gemini")
         if prev is not None and prev.ok:
             return None
         return _accept(s, now)
@@ -418,8 +419,9 @@ def _fetch_status():
 
 
 def _apply_status(icon: pystray.Icon | None, s) -> None:
+    service = _current_service()
     with _lock:
-        prev_s = _state.get("status")
+        prev_s = _service_status.get(service)
         # 실패(not s.ok) 시 이전의 유효한(ok) 상태가 이미 있다면 화면을 비우지 않고 수치 유지
         if (s is None or not s.ok) and (prev_s is not None and prev_s.ok):
             icon_status = prev_s
@@ -427,11 +429,12 @@ def _apply_status(icon: pystray.Icon | None, s) -> None:
         else:
             icon_status = s
             _state["status"] = s
+            if s and s.ok:
+                _service_status[service] = s
 
     if icon is None:
         return
     mode = _theme_mode()
-    service = _current_service()
     if icon_status and icon_status.ok:
         icon.icon = render_pill(icon_status.session.percent, icon_status.weekly.percent, mode, service)
     else:
@@ -528,7 +531,7 @@ def _refresh_now(icon):
     """수동 새로고침."""
     service = _current_service()
     if service == "gemini":
-        global _gemini_retry_until, _gemini_backoff, _last_sample_ts
+        global _gemini_retry_until, _gemini_backoff
         now = time.time()
         # 수동 새로고침 시 즉시 재시도 허용
         _gemini_retry_until = 0.0
@@ -536,7 +539,9 @@ def _refresh_now(icon):
         if s.ok:
             _gemini_backoff = 10.0
             gemini_cache.save_cache(s)
-            _last_sample_ts = now
+            _service_sample_ts["gemini"] = now
+            with _lock:
+                _service_status["gemini"] = s
             _apply_status(icon, s)
         else:
             _gemini_retry_until = now + _gemini_backoff
@@ -546,7 +551,7 @@ def _refresh_now(icon):
                 _apply_status(icon, cached[0])
             else:
                 with _lock:
-                    prev = _state.get("status")
+                    prev = _service_status.get("gemini")
                 if prev is None or not prev.ok:
                     _apply_status(icon, s)
         return
@@ -555,9 +560,13 @@ def _refresh_now(icon):
     global _retry_until
     cached = desktop_cache.read_latest()
     if cached is not None and cached[1] < MANUAL_FRESH_AFTER:
-        _last_sample_ts = time.time() - cached[1]
-        _apply_status(icon, cached[0])
-        return
+        cached_ts = time.time() - cached[1]
+        if cached_ts >= _service_sample_ts.get("claude", 0.0):
+            _service_sample_ts["claude"] = cached_ts
+            with _lock:
+                _service_status["claude"] = cached[0]
+            _apply_status(icon, cached[0])
+            return
 
     if time.time() < _retry_until:
         return
@@ -565,7 +574,9 @@ def _refresh_now(icon):
     now = time.time()
     s = api.get_status()
     if s.ok:
-        _last_sample_ts = now
+        _service_sample_ts["claude"] = now
+        with _lock:
+            _service_status["claude"] = s
         _apply_status(icon, s)
     elif s.retry_after:
         _retry_until = time.time() + s.retry_after
@@ -580,19 +591,30 @@ def _set_service(name: str):
         cfg = config.load()
         cfg["service"] = name
         config.save(cfg)
-        global _last_sample_ts, _gemini_retry_until, _gemini_backoff
-        _last_sample_ts = 0.0
+        global _gemini_retry_until, _gemini_backoff
         _gemini_retry_until = 0.0
         _gemini_backoff = 10.0
-        # 캐시된 값이 있으면 즉시 화면에 반영하여 딜레이 없이 전환
-        if name == "gemini":
-            cached = gemini_cache.load_cache()
-            if cached is not None:
-                _apply_status(icon, cached[0])
+        # 1순위: 메모리에 이미 보관 중인 해당 서비스의 최신 상태가 있으면 즉시 렌더링 (과거 캐시 점프 완전 방지)
+        with _lock:
+            mem_s = _service_status.get(name)
+        if mem_s is not None and mem_s.ok:
+            _apply_status(icon, mem_s)
         else:
-            cached = desktop_cache.read_latest()
-            if cached is not None:
-                _apply_status(icon, cached[0])
+            # 2순위: 최초 실행 등 메모리에 없으면 디스크 캐시 읽기
+            if name == "gemini":
+                cached = gemini_cache.load_cache()
+                if cached is not None:
+                    _service_sample_ts["gemini"] = time.time() - cached[1]
+                    with _lock:
+                        _service_status["gemini"] = cached[0]
+                    _apply_status(icon, cached[0])
+            else:
+                cached = desktop_cache.read_latest()
+                if cached is not None:
+                    _service_sample_ts["claude"] = time.time() - cached[1]
+                    with _lock:
+                        _service_status["claude"] = cached[0]
+                    _apply_status(icon, cached[0])
         icon.update_menu()
         # 백그라운드 스레드에서 실시간 최신값 조회 (UI 프리징 완전 방지)
         threading.Thread(target=_refresh_now, args=(icon,), daemon=True).start()
