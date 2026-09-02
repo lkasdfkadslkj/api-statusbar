@@ -22,9 +22,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 import config
 import desktop_cache
+import gemini_api
+import gemini_cache
 import usage_api as api
 
-_state: dict = {"status": None}   # usage_api.Status
+_state: dict = {"status": None}   # usage_api.Status | gemini_api.Status
 _lock = threading.Lock()
 _stop = threading.Event()
 
@@ -33,6 +35,9 @@ _stop = threading.Event()
 # 동시에 API 를 두들기지 않게 한다.
 _last_fallback = 0.0
 _retry_until = 0.0
+# Gemini 연결 실패 시 점진적 백오프 (불필요한 ps -A/lsof 반복 방지)
+_gemini_retry_until = 0.0
+_gemini_backoff = 10.0
 # 마지막으로 화면에 반영한 샘플의 절대 시각(초). 데스크톱 캐시 파일이 아직 새
 # 값을 안 남겼을 때, 수동 새로고침으로 이미 보여준 더 최신 값을 그 오래된
 # 샘플로 되돌리지 않기 위한 기준(_accept 참고).
@@ -101,10 +106,16 @@ def _theme_mode() -> str:
     return theme if theme in ("light", "dark") else "auto"
 
 
-# Claude 브랜드 스파클(공식 로고 SVG를 미리 래스터화해 둔 sparkle_source.png)을
-# 실루엣 마스크로 읽어, 라이트/다크 팔레트 색으로 tint 해서 붙인다.
-SPARKLE_ASSET = "sparkle_source.png"
-_sparkle_mask_cache: dict[int, Image.Image] = {}
+def _current_service() -> str:
+    """설정(config['service']): 'claude' | 'gemini'."""
+    svc = config.load().get("service", "claude")
+    return svc if svc in ("claude", "gemini") else "claude"
+
+
+# 서비스별 브랜드 아이콘 (Claude: sparkle_source.png, Gemini: gemini_source.png)
+SPARKLE_CLAUDE = "sparkle_source.png"
+SPARKLE_GEMINI = "gemini_source.png"
+_mask_cache: dict[tuple[str, int], Image.Image] = {}
 
 
 def _asset_path(name: str) -> str:
@@ -112,19 +123,19 @@ def _asset_path(name: str) -> str:
     return os.path.join(base, name)
 
 
-def _sparkle_mask(size: int) -> Image.Image:
-    """sparkle_source.png(검정 도형 + 알파)를 size×size "L" 모드 알파 마스크로."""
-    cached = _sparkle_mask_cache.get(size)
+def _glyph_mask(asset_name: str, size: int) -> Image.Image:
+    key = (asset_name, size)
+    cached = _mask_cache.get(key)
     if cached is not None:
         return cached
-    src = Image.open(_asset_path(SPARKLE_ASSET)).convert("RGBA")
+    src = Image.open(_asset_path(asset_name)).convert("RGBA")
     mask = src.resize((size, size), Image.LANCZOS).getchannel("A")
-    _sparkle_mask_cache[size] = mask
+    _mask_cache[key] = mask
     return mask
 
 
-def _paste_sparkle(img: Image.Image, cx: float, cy: float, d: int, fill) -> None:
-    mask = _sparkle_mask(d)
+def _paste_sparkle(img: Image.Image, cx: float, cy: float, d: int, fill, asset_name: str = SPARKLE_CLAUDE) -> None:
+    mask = _glyph_mask(asset_name, d)
     tint = Image.new("RGBA", (d, d), fill)
     tint.putalpha(mask)
     img.alpha_composite(tint, (round(cx - d / 2), round(cy - d / 2)))
@@ -187,7 +198,7 @@ def _render_text(txt: str, rgba) -> Image.Image:
     return img
 
 
-def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str) -> Image.Image:
+def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str, service: str = "claude") -> Image.Image:
     """스파클 글리프 + 5h/7d % 두 칸을 보여주는 아이콘.
 
     mode 가 'auto'(기본)면 macOS 진짜 템플릿 이미지(NSImage.isTemplate)로
@@ -216,7 +227,8 @@ def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str) -> I
     img = Image.new("RGBA", (width, PILL_H), (0, 0, 0, 0))
 
     gcx, gcy = PAD_X + GLYPH_D / 2, PILL_H / 2
-    _paste_sparkle(img, gcx, gcy, GLYPH_D, fg)
+    glyph_asset = SPARKLE_GEMINI if service == "gemini" else SPARKLE_CLAUDE
+    _paste_sparkle(img, gcx, gcy, GLYPH_D, fg, glyph_asset)
 
     x = PAD_X + GLYPH_D + GAP
     for glyph in (img1, img2):
@@ -271,14 +283,42 @@ def _accept(status, sample_ts: float | None):
 
 
 def _fetch_status():
-    """데스크톱 캐시 우선, 없거나 오래됐을 때만 API 폴백.
+    """선택된 서비스(Claude / Gemini)에 맞춰 사용량 상태 조회."""
+    service = _current_service()
+    if service == "gemini":
+        global _gemini_retry_until, _gemini_backoff
+        now = time.time()
+        # 연결 실패 백오프 중이면 프로세스 탐색/HTTP 호출을 스킵하고 캐시로 즉시 폴백
+        if now < _gemini_retry_until:
+            cached = gemini_cache.load_cache()
+            if cached is not None:
+                return _accept(cached[0], now - cached[1])
+            with _lock:
+                prev = _state.get("status")
+            if prev is not None and prev.ok:
+                return None
 
-    Claude 데스크톱 앱이 켜져 있으면 이미 남기고 있는 로컬 캐시를 읽기만
-    하므로 API 호출이 0회다(taskbar.py 와 동일 정책). 캐시가 없거나 오래되면
-    (앱 꺼짐) usage_api 로 폴백하되, 폴링 주기·429 Retry-After 를 지킨다.
-    표시할 값이 전혀 없거나 이미 보여준 값보다 오래됐으면 None 을 반환해
-    refresh() 가 이전 상태를 유지하게 한다.
-    """
+        s = gemini_api.get_status()
+        if s.ok:
+            _gemini_retry_until = 0.0
+            _gemini_backoff = 10.0  # 성공 시 백오프 초기화
+            gemini_cache.save_cache(s)
+            return _accept(s, now)
+
+        # 실패 시 점진적 백오프 (10s -> 20s -> 40s -> 80s -> 120s)
+        _gemini_retry_until = now + _gemini_backoff
+        _gemini_backoff = min(_gemini_backoff * 2, 120.0)
+
+        cached = gemini_cache.load_cache()
+        if cached is not None:
+            return _accept(cached[0], now - cached[1])
+        with _lock:
+            prev = _state.get("status")
+        if prev is not None and prev.ok:
+            return None
+        return _accept(s, now)
+
+    # --- 기존 Claude 로직 유지 ---
     global _last_fallback, _retry_until
     cached = desktop_cache.read_latest()
     cached_ts = time.time() - cached[1] if cached is not None else None
@@ -287,7 +327,7 @@ def _fetch_status():
         return _accept(cached[0], cached_ts)
 
     now = time.time()
-    poll = config.load()["poll_seconds"]
+    poll = config.load().get("poll_seconds", 900)
     if now - _last_fallback < poll or now < _retry_until:
         return _accept(cached[0], cached_ts) if cached is not None else None
 
@@ -305,14 +345,23 @@ def _fetch_status():
 
 def _apply_status(icon: pystray.Icon | None, s) -> None:
     with _lock:
-        _state["status"] = s
+        prev_s = _state.get("status")
+        # 실패(not s.ok) 시 이전의 유효한(ok) 상태가 이미 있다면 화면을 비우지 않고 수치 유지
+        if (s is None or not s.ok) and (prev_s is not None and prev_s.ok):
+            icon_status = prev_s
+            _state["status"] = s if s is not None else prev_s
+        else:
+            icon_status = s
+            _state["status"] = s
+
     if icon is None:
         return
     mode = _theme_mode()
-    if s.ok:
-        icon.icon = render_pill(s.session.percent, s.weekly.percent, mode)
+    service = _current_service()
+    if icon_status and icon_status.ok:
+        icon.icon = render_pill(icon_status.session.percent, icon_status.weekly.percent, mode, service)
     else:
-        icon.icon = render_pill(None, None, mode)
+        icon.icon = render_pill(None, None, mode, service)
     icon.title = _tooltip()
     icon.update_menu()
 
@@ -327,10 +376,22 @@ def refresh(icon: pystray.Icon | None = None):
 def _tooltip() -> str:
     with _lock:
         s = _state["status"]
+    service = _current_service()
+    name = "Gemini" if service == "gemini" else "Claude"
     if s is None:
-        return "Claude 사용량 (로딩중…)"
+        return f"{name} 사용량 (로딩중…)"
     if not s.ok:
-        return f"Claude 사용량\n오류: {s.error}"
+        return f"{name} 사용량\n오류: {s.error}"
+
+    if service == "gemini":
+        r5 = f" (리셋: {s.session.reset_str})" if getattr(s.session, "reset_str", None) else ""
+        rw = f" (리셋: {s.weekly.reset_str})" if getattr(s.weekly, "reset_str", None) else ""
+        return (
+            "Gemini 사용량\n"
+            f"5시간:  {s.session.percent}%{r5}\n"
+            f"주간:   {s.weekly.percent}%{rw}"
+        )
+
     return (
         "Claude 사용량 (Pro)\n"
         f"5시간:  {s.session.percent}%\n"
@@ -343,22 +404,33 @@ def _tooltip() -> str:
 def _mi_session(_):
     with _lock:
         s = _state["status"]
+    service = _current_service()
     if not s or not s.ok:
         return "5시간: -"
+    if service == "gemini":
+        r = f" ({s.session.reset_str})" if getattr(s.session, "reset_str", None) else ""
+        return f"5시간 제한: {s.session.percent}%{r}"
     return f"5시간 제한: {s.session.percent}%"
 
 
 def _mi_weekly(_):
     with _lock:
         s = _state["status"]
+    service = _current_service()
     if not s or not s.ok:
         return "주간: -"
+    if service == "gemini":
+        r = f" ({s.weekly.reset_str})" if getattr(s.weekly, "reset_str", None) else ""
+        return f"주간·전체: {s.weekly.percent}%{r}"
     return f"주간·전체: {s.weekly.percent}%"
 
 
 def _mi_credit(_):
     with _lock:
         s = _state["status"]
+    service = _current_service()
+    if service == "gemini":
+        return "모델: Gemini Models (공유)"
     if not s or not s.ok:
         return "크레딧: -"
     return f"크레딧: ${s.credit_used:.2f} / ${s.credit_limit:.0f}"
@@ -379,18 +451,34 @@ MANUAL_FRESH_AFTER = 120  # 수동 새로고침에서 "캐시가 신선하다"�
 
 
 def _refresh_now(icon):
-    """수동 새로고침. 캐시가 아주 최근(2분 이내) 샘플이면 그걸 쓰고, 그보다
-    오래됐으면(=데스크톱 앱이 아직 새 샘플을 안 남겼으면) 실시간 API 를
-    바로 호출한다. 사용자가 명시적으로 누른 클릭이므로 poll_seconds 주기
-    제한은 무시하고 429 쿨다운만 지킨다. 결과 알림(팝업)은 띄우지 않고
-    아이콘·메뉴 값 갱신으로만 조용히 반영한다.
+    """수동 새로고침."""
+    service = _current_service()
+    if service == "gemini":
+        global _gemini_retry_until, _gemini_backoff, _last_sample_ts
+        now = time.time()
+        # 수동 새로고침 시 즉시 재시도 허용
+        _gemini_retry_until = 0.0
+        s = gemini_api.get_status()
+        if s.ok:
+            _gemini_backoff = 10.0
+            gemini_cache.save_cache(s)
+            _last_sample_ts = now
+            _apply_status(icon, s)
+        else:
+            _gemini_retry_until = now + _gemini_backoff
+            _gemini_backoff = min(_gemini_backoff * 2, 120.0)
+            cached = gemini_cache.load_cache()
+            if cached is not None:
+                _apply_status(icon, cached[0])
+            else:
+                with _lock:
+                    prev = _state.get("status")
+                if prev is None or not prev.ok:
+                    _apply_status(icon, s)
+        return
 
-    passive 워커의 STALE_AFTER(60분)보다 훨씬 짧게 잡은 이유: "새로고침"을
-    눌렀는데 캐시가 신선하다는 이유로 옛날 값을 그대로 보여주면(예: 실제
-    사용량은 늘었는데 데스크톱 앱이 아직 파일에 안 썼을 때) 버튼이 무의미해
-    보인다.
-    """
-    global _retry_until, _last_sample_ts
+    # --- 기존 Claude 로직 유지 ---
+    global _retry_until
     cached = desktop_cache.read_latest()
     if cached is not None and cached[1] < MANUAL_FRESH_AFTER:
         _last_sample_ts = time.time() - cached[1]
@@ -403,9 +491,6 @@ def _refresh_now(icon):
     now = time.time()
     s = api.get_status()
     if s.ok:
-        # 방금 실시간 API 로 받은 값이므로 지금 이 순간이 샘플 시각이다. 이걸
-        # 기록해 둬야 passive 워커가 몇 초 뒤 아직 안 갱신된(더 오래된) 데스크톱
-        # 캐시로 이 값을 도로 덮어쓰지 않는다.
         _last_sample_ts = now
         _apply_status(icon, s)
     elif s.retry_after:
@@ -414,6 +499,36 @@ def _refresh_now(icon):
 
 def _do_refresh(icon, item):
     threading.Thread(target=_refresh_now, args=(icon,), daemon=True).start()
+
+
+def _set_service(name: str):
+    def handler(icon, item):
+        cfg = config.load()
+        cfg["service"] = name
+        config.save(cfg)
+        global _last_sample_ts, _gemini_retry_until, _gemini_backoff
+        _last_sample_ts = 0.0
+        _gemini_retry_until = 0.0
+        _gemini_backoff = 10.0
+        # 캐시된 값이 있으면 즉시 화면에 반영하여 딜레이 없이 전환
+        if name == "gemini":
+            cached = gemini_cache.load_cache()
+            if cached is not None:
+                _apply_status(icon, cached[0])
+        else:
+            cached = desktop_cache.read_latest()
+            if cached is not None:
+                _apply_status(icon, cached[0])
+        icon.update_menu()
+        # 백그라운드 스레드에서 실시간 최신값 조회 (UI 프리징 완전 방지)
+        threading.Thread(target=_refresh_now, args=(icon,), daemon=True).start()
+    return handler
+
+
+def _service_checked(name: str):
+    def checked(item):
+        return config.load().get("service", "claude") == name
+    return checked
 
 
 def _set_theme(name: str):
@@ -456,6 +571,12 @@ def _worker(icon: pystray.Icon):
 
 def main():
     config.ensure_file()
+    model_menu = pystray.Menu(
+        pystray.MenuItem("Claude", _set_service("claude"),
+                         checked=_service_checked("claude"), radio=True),
+        pystray.MenuItem("Gemini", _set_service("gemini"),
+                         checked=_service_checked("gemini"), radio=True),
+    )
     theme_menu = pystray.Menu(
         pystray.MenuItem("자동(시스템 설정 따름)", _set_theme("auto"),
                          checked=_theme_checked("auto"), radio=True),
@@ -472,15 +593,16 @@ def main():
         pystray.MenuItem(_mi_weekly, None, enabled=True),
         pystray.MenuItem(_mi_credit, None, enabled=True),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("모델 선택", model_menu),
         pystray.MenuItem("테마", theme_menu),
         pystray.MenuItem("지금 새로고침", _do_refresh),
         pystray.MenuItem("설정 파일 열기", _open_config),
         pystray.MenuItem("종료", _quit),
     )
     icon = WideIcon(
-        "claude_usage",
-        icon=render_pill(None, None, _theme_mode()),
-        title="Claude 사용량 (로딩중…)",
+        "api_statusbar",
+        icon=render_pill(None, None, _theme_mode(), _current_service()),
+        title=f"{'Gemini' if _current_service() == 'gemini' else 'Claude'} 사용량 (로딩중…)",
         menu=menu,
     )
     threading.Thread(target=_worker, args=(icon,), daemon=True).start()

@@ -5,7 +5,10 @@ a = Analysis(
     ['tray.py'],
     pathex=[],
     binaries=[],
-    datas=[('sparkle_source.png', '.')],
+    datas=[
+        ('sparkle_source.png', '.'),
+        ('gemini_source.png', '.'),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -45,7 +48,7 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='ClaudeUsage.app',
-    icon='icon.icns',
+    icon='icon_gemini_50_50_black_gemini_bg.icns',
     bundle_identifier='com.hanjaekyeong.claudeusage',
     info_plist={
         'LSUIElement': True,   # Dock 아이콘 숨김 - 메뉴바 트레이 아이콘만 표시
