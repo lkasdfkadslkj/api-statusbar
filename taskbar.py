@@ -21,9 +21,12 @@ import threading
 import time
 import tkinter as tk
 from ctypes import wintypes
+from datetime import datetime, timezone
 
 import config
 import desktop_cache
+import gemini_api
+import gemini_cache
 import usage_api as api
 
 u32 = ctypes.windll.user32
@@ -44,6 +47,20 @@ u32.SetWindowPos.restype = wintypes.BOOL
 u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
                              ctypes.c_int, ctypes.c_int, ctypes.c_int,
                              wintypes.UINT]
+
+
+def _attach_default_desktop():
+    """만약 프로세스가 별도 격리 데스크톱(예: IDE 샌드박스)에서 시작되었다면
+    실제 작업표시줄이 있는 'Default' 대화형 데스크톱으로 전환한다."""
+    try:
+        hdesk = u32.OpenDesktopW("Default", 0, False, 0x01FF)
+        if hdesk:
+            u32.SetThreadDesktop(hdesk)
+    except Exception:
+        pass
+
+
+_attach_default_desktop()
 
 
 def _init_dpi():
@@ -84,14 +101,14 @@ GREY = "#8b90a0"
 
 # --- 세로 2줄 레이아웃 (px): 5h 위, 7d 아래 ---
 FONT = ("Segoe UI", 8, "bold")
-LBLW = 52       # "Claude 5h" 라벨 폭
+LBLW = 54       # "Claude 5h" / "Gemini 5h" 라벨 폭 (~52-53px)
 GAP1 = 6
 BARW = 42
 BARH = 7
 GAP2 = 6
 PCTW = 30
 PADX = 10
-W = PADX * 2 + LBLW + GAP1 + BARW + GAP2 + PCTW
+W = PADX * 2 + LBLW + GAP1 + BARW + GAP2 + PCTW  # 158
 H = 40
 ROW_Y = (13, 29)   # 두 줄의 세로 중심
 MARGIN_RIGHT = 12
@@ -128,7 +145,8 @@ def _pos_int(v, default, lo=0, hi=None):
 
 
 class TaskbarBar:
-    def __init__(self):
+    def __init__(self, dev=False):
+        self.is_dev = dev
         self.cfg = config.load()
         # config.json 을 손으로 편집하다 null/문자열이 들어가도 죽지 않게 정규화.
         self.cfg["crit_pct"] = _pos_int(self.cfg.get("crit_pct"), 95, lo=1, hi=100)
@@ -136,23 +154,50 @@ class TaskbarBar:
             self.cfg.get("taskbar_x_offset"), 0, lo=-4000, hi=4000)
         self.cfg["taskbar_y_offset"] = _pos_int(
             self.cfg.get("taskbar_y_offset"), 0, lo=-4000, hi=4000)
+        self.dev_offset = -(W + 8) if self.is_dev else 0
         if self.cfg.get("monitor") not in ("all", "primary", "secondary"):
             self.cfg["monitor"] = "all"
-        self._good = None       # 마지막 성공 Status
-        self._stale = False     # 최근 조회 실패(만료/429/네트워크) 여부
-        self._err = None        # 마지막 실패 메시지
-        self._flash_text = None  # 일시 표시 메시지(보정 결과 등)
-        self._flash_until = 0.0
-        self._source = "api"     # 마지막 값의 출처: desktop | api
-        self._retry_until = 0.0  # 429 쿨다운 종료 시각(워커/수동 새로고침 공유)
-        # 지난 실행의 마지막 값을 디스크에서 복원(재시작·벌칙 중에도 값 표시)
+
+        self._service = self.cfg.get("service", "claude")
+        if self._service not in ("claude", "gemini"):
+            self._service = "claude"
+
+        self._service_status: dict[str, any] = {"claude": None, "gemini": None}
+        self._service_sample_ts: dict[str, float] = {"claude": 0.0, "gemini": 0.0}
+        self._gemini_retry_until = 0.0
+        self._gemini_backoff = 10.0
+
+        # 지난 실행의 Claude 캐시 복원
         cached = config.load_cache()
         if cached and cached.get("data"):
             try:
-                self._good = api.status_from_dict(cached["data"])
-                self._stale = True
+                c_s = api.status_from_dict(cached["data"])
+                self._service_status["claude"] = c_s
+                self._service_sample_ts["claude"] = cached.get("ts", 0.0)
             except (KeyError, TypeError):
                 pass
+        if self._service_status["claude"] is None:
+            d_cached = desktop_cache.read_latest()
+            if d_cached and d_cached[0].ok:
+                self._service_status["claude"] = d_cached[0]
+                self._service_sample_ts["claude"] = time.time() - d_cached[1]
+
+        # 지난 실행의 Gemini 캐시 복원
+        g_cached = gemini_cache.load_cache()
+        if g_cached and g_cached[0].ok:
+            self._service_status["gemini"] = g_cached[0]
+            self._service_sample_ts["gemini"] = time.time() - g_cached[1]
+
+        self._good = self._service_status.get(self._service)  # 마지막 성공 Status
+        sample_ts = self._service_sample_ts.get(self._service, 0.0)
+        current_age = (time.time() - sample_ts) if sample_ts > 0 else 0.0
+        self._stale = current_age >= desktop_cache.DIM_AFTER   # 24시간 이상 된 아주 오래된 캐시만 흐리게(dim)
+        self._err = None                                      # 마지막 실패 메시지
+        self._flash_text = None                               # 일시 표시 메시지(보정 결과 등)
+        self._flash_until = 0.0
+        self._source = "desktop" if self._good else "api"     # 마지막 값의 출처: desktop | api
+        self._retry_until = 0.0                               # 429 쿨다운 종료 시각(워커/수동 새로고침 공유)
+
         self._lock = threading.Lock()
         self._stop = threading.Event()
 
@@ -166,10 +211,7 @@ class TaskbarBar:
             self.bg = BG
 
         self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label="지금 새로고침", command=self._refresh_now)
-        self.menu.add_command(label="설정 파일 열기", command=self._open_config)
-        self.menu.add_separator()
-        self.menu.add_command(label="종료", command=self._quit)
+        self._update_menu()
 
         self.panels = {}        # {작업표시줄 hwnd: (win, canvas)}
         self._panel_geom = {}   # {작업표시줄 hwnd: "x,y"} 중복 재배치 방지
@@ -216,8 +258,7 @@ class TaskbarBar:
         canvas = tk.Canvas(win, width=W, height=H, bg=self.bg,
                            highlightthickness=0, bd=0)
         canvas.pack()
-        for w in (win, canvas):
-            w.bind("<Button-3>", self._on_menu)
+        canvas.bind("<Button-3>", self._on_menu)
         self.panels[tb] = (win, canvas)
 
     def _place_one(self, tb, win):
@@ -235,7 +276,7 @@ class TaskbarBar:
             top = trr.top if trr else tbr.bottom - 200
             x = tbr.left + (tbw - W) // 2
             y = top - H - MARGIN_RIGHT
-        x += self.cfg["taskbar_x_offset"]      # __init__ 에서 정규화됨
+        x += self.cfg["taskbar_x_offset"] + self.dev_offset
         y += self.cfg["taskbar_y_offset"]
         x = min(max(x, tbr.left), max(tbr.left, tbr.right - W))
         y = min(max(y, tbr.top), max(tbr.top, tbr.bottom - H))
@@ -274,6 +315,8 @@ class TaskbarBar:
         interval = _pos_int(self.cfg.get("poll_seconds"), 900, lo=600)
         self._last_fallback = 0.0
         seen = time.time()
+        # 앱 시작 직후 1회 백그라운드 최신값 동기화
+        threading.Thread(target=self._fetch_latest_silent, daemon=True).start()
         while not self._stop.is_set():
             # 사이클을 방어한다. 예외가 새면 워커 스레드가 조용히 죽어
             # 위젯이 마지막 값에서 영구히 멈춘다(사용자는 원인을 알 수 없음).
@@ -291,13 +334,98 @@ class TaskbarBar:
                 self._last_fallback = 0.0
             seen = now
 
+    def _toggle_model(self):
+        next_svc = "gemini" if self._service == "claude" else "claude"
+        self._service = next_svc
+        self.cfg["service"] = next_svc
+
+        with self._lock:
+            # 기존 플래시 메시지 즉시 제거하여 숫자가 가려지지 않게 함
+            self._flash_text = None
+            self._flash_until = 0.0
+
+            # 1순위: 인메모리 최신 캐시
+            mem_s = self._service_status.get(next_svc)
+            if mem_s is not None and mem_s.ok:
+                self._good = mem_s
+                self._stale = False
+                self._err = None
+            else:
+                # 2순위: 디스크 캐시 즉시 복원
+                if next_svc == "gemini":
+                    cached = gemini_cache.load_cache()
+                else:
+                    cached = desktop_cache.read_latest()
+                if cached is not None and cached[0].ok:
+                    self._good = cached[0]
+                    self._service_status[next_svc] = cached[0]
+                    self._service_sample_ts[next_svc] = time.time() - cached[1]
+                    self._stale = False
+                    self._err = None
+                else:
+                    self._good = None
+                    self._stale = False
+                    self._err = None
+
+        # 클릭한 바로 그 순간 0.001초만에 즉각 화면 다시 그리기!
+        self._redraw()
+        threading.Thread(target=config.save, args=(self.cfg,), daemon=True).start()
+
+        # 백그라운드에서 실시간 최신값 비동기 조회 (화면 가림 없이 조용히 최신화)
+        threading.Thread(target=self._fetch_latest_silent, daemon=True).start()
+
+    def _fetch_latest_silent(self):
+        svc = self._service
+        if svc == "gemini":
+            self._gemini_retry_until = 0.0
+            now = time.time()
+            s = gemini_api.get_status()
+            if s.ok:
+                self._gemini_backoff = 10.0
+                gemini_cache.save_cache(s)
+                with self._lock:
+                    self._service_status["gemini"] = s
+                    self._service_sample_ts["gemini"] = now
+                if self._service == "gemini":
+                    self._set(s, source="api")
+            else:
+                self._gemini_retry_until = now + self._gemini_backoff
+                self._gemini_backoff = min(self._gemini_backoff * 2, 120.0)
+        else:
+            cached = desktop_cache.read_latest()
+            now = time.time()
+            if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
+                s, _ = cached
+                with self._lock:
+                    self._service_status["claude"] = s
+                    self._service_sample_ts["claude"] = now - cached[1]
+                if self._service == "claude":
+                    self._set(s, source="desktop")
+                return
+            s = api.get_status()
+            if s.ok:
+                with self._lock:
+                    self._service_status["claude"] = s
+                    self._service_sample_ts["claude"] = now
+                if self._service == "claude":
+                    self._set(s, source="api")
+
     def _worker_once(self, interval):
         """워커 1회 사이클. 예외는 호출자(_worker)가 흡수한다."""
+        if self._service == "gemini":
+            self._worker_once_gemini(interval)
+        else:
+            self._worker_once_claude(interval)
+
+    def _worker_once_claude(self, interval):
         cached = desktop_cache.read_latest()
         if cached is not None:
             s, age = cached
-            # 로컬 파일 값은 항상 표시. 아주 오래됐을 때만 흐리게(dim).
-            self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER)
+            with self._lock:
+                self._service_status["claude"] = s
+                self._service_sample_ts["claude"] = time.time() - age
+            if self._service == "claude":
+                self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER)
             if age < desktop_cache.STALE_AFTER:
                 return            # 충분히 신선 → API 를 건드리지 않음
         # 폴백: 데스크톱 캐시가 없거나(앱 미실행) 오래됨. 쿨다운/한도 준수.
@@ -309,11 +437,48 @@ class TaskbarBar:
         self._last_fallback = now
         s = api.get_status()
         if s.ok:
-            self._set(s, source="api")
+            with self._lock:
+                self._service_status["claude"] = s
+                self._service_sample_ts["claude"] = now
+            if self._service == "claude":
+                self._set(s, source="api")
         elif s.retry_after:       # 429: 쿨다운만 기록, 표시 중인 값은 유지
             with self._lock:
                 self._retry_until = time.time() + s.retry_after
-        # 폴백이 실패해도 위에서 띄운 desktop 값을 회색으로 만들지 않는다
+
+    def _worker_once_gemini(self, interval):
+        cached = gemini_cache.load_cache()
+        now = time.time()
+        if cached is not None:
+            s, age = cached
+            with self._lock:
+                self._service_status["gemini"] = s
+                self._service_sample_ts["gemini"] = now - age
+            if self._service == "gemini" and self._good is None:
+                self._set(s, source="desktop", stale=age >= gemini_cache.DIM_AFTER)
+            if age < gemini_cache.STALE_AFTER:
+                return
+
+        if now < self._gemini_retry_until:
+            return
+        s = gemini_api.get_status()
+        if s.ok:
+            self._gemini_backoff = 10.0
+            gemini_cache.save_cache(s)
+            with self._lock:
+                self._service_status["gemini"] = s
+                self._service_sample_ts["gemini"] = now
+            if self._service == "gemini":
+                self._set(s, source="api")
+        else:
+            self._gemini_retry_until = now + self._gemini_backoff
+            self._gemini_backoff = min(self._gemini_backoff * 2, 120.0)
+            if cached is not None:
+                if self._service == "gemini":
+                    self._set(cached[0], source="desktop", stale=True)
+            else:
+                if self._service == "gemini":
+                    self._set(s, source="api", stale=True)
 
     def _flash(self, text, secs=4):
         with self._lock:
@@ -323,24 +488,64 @@ class TaskbarBar:
     def _refresh_now(self):
         self._flash("새로고침…", 10)
         def run():
-            cached = desktop_cache.read_latest()
-            if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
-                s, _ = cached
+            if self._service == "gemini":
+                self._refresh_now_gemini()
+            else:
+                self._refresh_now_claude()
+        threading.Thread(target=run, daemon=True).start()
+
+    def _refresh_now_gemini(self):
+        self._gemini_retry_until = 0.0
+        now = time.time()
+        s = gemini_api.get_status()
+        if s.ok:
+            self._gemini_backoff = 10.0
+            gemini_cache.save_cache(s)
+            with self._lock:
+                self._service_status["gemini"] = s
+                self._service_sample_ts["gemini"] = now
+            if self._service == "gemini":
+                self._set(s, source="api")
+                self._flash("갱신됨 ✓ (Gemini)")
+        else:
+            self._gemini_retry_until = now + self._gemini_backoff
+            self._gemini_backoff = min(self._gemini_backoff * 2, 120.0)
+            cached = gemini_cache.load_cache()
+            if cached is not None:
+                if self._service == "gemini":
+                    self._set(cached[0], source="desktop", stale=True)
+                    self._flash("오프라인 (캐시 표시)", 5)
+            else:
+                if self._service == "gemini":
+                    self._set(s, source="api", stale=True)
+                    self._flash(f"실패: {s.error}", 6)
+
+    def _refresh_now_claude(self):
+        cached = desktop_cache.read_latest()
+        if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
+            s, _ = cached
+            with self._lock:
+                self._service_status["claude"] = s
+                self._service_sample_ts["claude"] = time.time() - cached[1]
+            if self._service == "claude":
                 self._set(s, source="desktop")
                 self._flash("갱신됨 ✓ (데스크톱 캐시)")
-                return
-            # 캐시가 오래됨 → API 폴백. 단 429 쿨다운 중이면 때리지 않는다
-            # (재시도할수록 벌칙이 늘어남). 절전 복귀 직후가 대표적인 경우.
-            with self._lock:                      # 공유 상태는 락 안에서 읽는다
-                left = self._retry_until - time.time()
-                have_value = self._good is not None
-            if left > 0:
-                if cached is not None and not have_value:
-                    # 표시할 값이 아예 없으면 오래된 샘플이라도 흐리게 띄운다
+            return
+        with self._lock:
+            left = self._retry_until - time.time()
+            have_value = self._good is not None
+        if left > 0:
+            if cached is not None and not have_value:
+                if self._service == "claude":
                     self._set(cached[0], source="desktop", stale=True)
-                self._flash(f"대기중 {int(left // 60) + 1}분", 5)
-                return
-            s = api.get_status()
+            self._flash(f"대기중 {int(left // 60) + 1}분", 5)
+            return
+        s = api.get_status()
+        with self._lock:
+            if s.ok:
+                self._service_status["claude"] = s
+                self._service_sample_ts["claude"] = time.time()
+        if self._service == "claude":
             self._set(s, source="api")
             if s.ok:
                 self._flash("갱신됨 ✓")
@@ -348,17 +553,16 @@ class TaskbarBar:
                 self._flash(f"한도 초과 · {s.retry_after // 60 + 1}분 후 재시도", 6)
             else:
                 self._flash(f"실패: {s.error}", 6)
-        threading.Thread(target=run, daemon=True).start()
 
     def _set(self, s, source="api", stale=False):
         save = False
+        svc = self._service
         with self._lock:
             if s.ok:
                 self._good = s
                 self._stale = stale
                 self._err = None
                 self._source = source
-                # 데스크톱 캐시 값은 이미 디스크에 있으니 재저장 불필요
                 save = source == "api"
             else:
                 self._stale = True   # 마지막 성공값(_good)은 그대로 유지
@@ -366,9 +570,14 @@ class TaskbarBar:
                 if s.retry_after:    # 429: 서버가 준 대기 시간을 전역으로 지킨다
                     self._retry_until = time.time() + s.retry_after
         if save:
-            # 디스크 쓰기는 락 밖에서. 락을 쥔 채 I/O 를 하면 그 사이 메인 스레드의
-            # _tick(렌더)이 락을 기다리며 잠깐 멈출 수 있다.
-            config.save_cache({"ts": time.time(), "data": api.status_to_dict(s)})
+            if svc == "gemini":
+                gemini_cache.save_cache(s)
+            else:
+                config.save_cache({"ts": time.time(), "data": api.status_to_dict(s)})
+        try:
+            self.root.after_idle(self._redraw)
+        except Exception:
+            pass
 
     # ---- 렌더 ----
     @staticmethod
@@ -398,7 +607,7 @@ class TaskbarBar:
         c.create_text(bx1 + GAP2 + PCTW, cy, text=txt, anchor="e",
                       fill=txt_col, font=FONT)
 
-    def _tick(self):
+    def _redraw(self):
         with self._lock:
             s = self._good
             stale = self._stale
@@ -406,6 +615,13 @@ class TaskbarBar:
             flash = self._flash_text if time.time() < self._flash_until else None
         for _win, canvas in self.panels.values():
             self._render(canvas, s, stale, err, flash)
+            try:
+                canvas.update_idletasks()
+            except Exception:
+                pass
+
+    def _tick(self):
+        self._redraw()
         if not self._stop.is_set():
             self.root.after(1000, self._tick)
 
@@ -426,17 +642,77 @@ class TaskbarBar:
             c.create_text(W // 2, H // 2, text=msg, fill=GREY, font=FONT)
         else:
             # 마지막 성공값 표시. 실패 중이면 흐리게(dim).
-            self._row(c, ROW_Y[0], "Claude 5h", s.session.percent,
+            lbl_pfx = "Gemini" if self._service == "gemini" else "Claude"
+            self._row(c, ROW_Y[0], f"{lbl_pfx} 5h", s.session.percent,
                       s.session.severity, dim=stale)
-            self._row(c, ROW_Y[1], "Claude 7d", s.weekly.percent,
+            self._row(c, ROW_Y[1], f"{lbl_pfx} 7d", s.weekly.percent,
                       s.weekly.severity, dim=stale)
 
     # ---- 메뉴/조작 ----
+    @staticmethod
+    def _format_reset_label(lim, default_lbl):
+        if lim is None:
+            return f"{default_lbl}: --"
+        pct_str = f"{lim.percent}%" if lim.percent is not None else "--"
+
+        dt = getattr(lim, "resets_at", None)
+        reset_str = getattr(lim, "reset_str", None)
+
+        time_str = None
+        if reset_str:
+            time_str = reset_str
+        elif dt:
+            now = datetime.now(timezone.utc)
+            diff = dt - now
+            tot = int(diff.total_seconds())
+            if tot <= 0:
+                time_str = "곧 리셋"
+            else:
+                d = tot // 86400
+                h = (tot % 86400) // 3600
+                m = (tot % 3600) // 60
+                if d > 0:
+                    time_str = f"{d}일 {h}시간 후"
+                elif h > 0:
+                    time_str = f"{h}시간 {m}분 후"
+                else:
+                    time_str = f"{m}분 후"
+
+        if time_str:
+            return f"{default_lbl}: {pct_str} ({time_str})"
+        return f"{default_lbl}: {pct_str}"
+
+    def _update_menu(self):
+        self.menu.delete(0, "end")
+        with self._lock:
+            s = self._good
+            svc = self._service
+
+        lbl_pfx = "Gemini" if svc == "gemini" else "Claude"
+        if s and s.ok:
+            lbl_5h = self._format_reset_label(s.session, f"{lbl_pfx} 5시간")
+            lbl_7d = self._format_reset_label(s.weekly, f"{lbl_pfx} 7일")
+        else:
+            lbl_5h = f"{lbl_pfx} 5시간: --"
+            lbl_7d = f"{lbl_pfx} 7일: --"
+
+        self.menu.add_command(label=lbl_5h, command=lambda: None)
+        self.menu.add_command(label=lbl_7d, command=lambda: None)
+        self.menu.add_separator()
+        self.menu.add_command(label="모델 전환하기", command=self._toggle_model)
+        self.menu.add_separator()
+        self.menu.add_command(label="지금 새로고침", command=self._refresh_now)
+        self.menu.add_command(label="설정 파일 열기", command=self._open_config)
+        self.menu.add_separator()
+        self.menu.add_command(label="종료", command=self._quit)
+
     def _on_menu(self, e):
+        self._update_menu()
         try:
             self.menu.tk_popup(e.x_root, e.y_root)
         finally:
             self.menu.grab_release()
+        return "break"
 
     def _open_config(self):
         import os
@@ -455,7 +731,7 @@ class TaskbarBar:
         self.root.mainloop()
 
 
-def _claim_single_instance():
+def _claim_single_instance(dev=False):
     """이미 실행 중이면 False. 오버레이가 겹쳐 두 개 뜨는 것을 막는다.
 
     반환된 핸들은 프로세스가 살아있는 동안 유지해야 하므로 호출자가 보관한다.
@@ -465,14 +741,18 @@ def _claim_single_instance():
     k32.CreateMutexW.restype = wintypes.HANDLE
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
                                  wintypes.LPCWSTR]
-    h = k32.CreateMutexW(None, False, "ClaudeTaskbar_SingleInstance_v1")
+    mutex_name = "ClaudeTaskbar_DevInstance_v1" if dev else "ClaudeTaskbar_SingleInstance_v1"
+    h = k32.CreateMutexW(None, False, mutex_name)
     if not h:
         return None, True                  # mutex 생성 실패 시엔 실행을 막지 않음
     return h, k32.GetLastError() != ERROR_ALREADY_EXISTS
 
 
 if __name__ == "__main__":
-    _mutex, first = _claim_single_instance()
+    import sys
+    _attach_default_desktop()
+    is_dev = "--dev" in sys.argv or "--offset" in sys.argv
+    _mutex, first = _claim_single_instance(dev=is_dev)
     if not first:
         raise SystemExit(0)                # 이미 실행 중 → 조용히 종료
-    TaskbarBar().run()
+    TaskbarBar(dev=is_dev).run()
