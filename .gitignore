@@ -3,7 +3,9 @@ __pycache__/
 build/
 dist/
 *.spec
-!ClaudeUsage.spec
+!LLMUsage.spec
 
 .venv/
 .local/
+
+.DS_Store

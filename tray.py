@@ -5,8 +5,8 @@
 macOS는 pystray가 pyobjc(AppKit)를 통해 NSStatusItem을 그린다.
 
 실행:  python tray.py
-빌드:  Windows - pyinstaller --onefile --noconsole --name ClaudeUsage tray.py
-      macOS   - pyinstaller --windowed --name ClaudeUsage tray.py
+빌드:  Windows - pyinstaller --onefile --noconsole --name LLMUsage tray.py
+      macOS   - pyinstaller --windowed --name LLMUsage tray.py
 """
 from __future__ import annotations
 

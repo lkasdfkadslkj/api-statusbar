@@ -25,7 +25,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='ClaudeUsage',
+    name='LLMUsage',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -44,17 +44,17 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='ClaudeUsage',
+    name='LLMUsage',
 )
 app = BUNDLE(
     coll,
-    name='ClaudeUsage.app',
-    icon='icon_gemini_50_50_black_gemini_bg.icns',
+    name='LLMUsage.app',
+    icon='combined_icon.icns',
     bundle_identifier='com.hanjaekyeong.claudeusage',
     info_plist={
         'LSUIElement': True,   # Dock 아이콘 숨김 - 메뉴바 트레이 아이콘만 표시
         'NSHighResolutionCapable': True,
-        'CFBundleShortVersionString': '1.3.1',
-        'CFBundleVersion': '1.3.1',
+        'CFBundleShortVersionString': '1.3.2',
+        'CFBundleVersion': '1.3.2',
     },
 )

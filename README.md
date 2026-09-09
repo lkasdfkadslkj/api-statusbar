@@ -37,7 +37,7 @@ macOS 메뉴바에 **Claude / Gemini / ChatGPT(Codex)**의 5시간 / 주간 사�
 
 ## 실행 (macOS)
 
-1. [Releases](../../releases)에서 태그가 `macos-v`로 시작하는 최신 릴리즈의 `ClaudeUsage-macos.zip` 다운로드 후 압축 해제, `ClaudeUsage.app`을 Applications 폴더로 옮겨 실행 — 메뉴바에 바로 뜹니다(Dock 아이콘 없음).
+1. [Releases](../../releases)에서 태그가 `macos-v`로 시작하는 최신 릴리즈의 `LLMUsage-macos.zip` 다운로드 후 압축 해제, `LLMUsage.app`을 Applications 폴더로 옮겨 실행 — 메뉴바에 바로 뜹니다(Dock 아이콘 없음).
    * 최초 실행 시 서명되지 않은 앱 경고가 뜨면 `우클릭 → 열기`.
 2. 직접 소스에서 실행:
    ```bash
@@ -46,9 +46,9 @@ macOS 메뉴바에 **Claude / Gemini / ChatGPT(Codex)**의 5시간 / 주간 사�
    ```
 3. `.app` 번들을 직접 빌드하려면:
    ```bash
-   pyinstaller ClaudeUsage.spec
+   pyinstaller LLMUsage.spec
    ```
-   결과물은 `dist/ClaudeUsage.app`.
+   결과물은 `dist/LLMUsage.app`.
 
 설정 파일은 `~/Library/Application Support/claude-usage-tray/config.json`에서 관리됩니다 (서비스 선택, 테마, 폴링 주기 등).
 
@@ -62,7 +62,7 @@ macOS 메뉴바에 **Claude / Gemini / ChatGPT(Codex)**의 5시간 / 주간 사�
 - `token_store.py` — Claude 자격증명 기반 OAuth 토큰 관리
 - `config.py` — 설정 로드/저장 관리
 - `sparkle_source.png` / `gemini_source.png` — 메뉴바 렌더링용 브랜드 아이콘 알파 마스크
-- `icon_gemini_50_50_black_gemini_bg.icns` — macOS 앱 번들 아이콘
+- `combined_icon.icns` — macOS 앱 번들 아이콘
 
 ## Codex 모드
 
