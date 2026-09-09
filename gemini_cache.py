@@ -23,6 +23,7 @@ def save_cache(s: Status) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "t": time.time(),
+            "plan": s.plan,
             "session": {
                 "percent": s.session.percent,
                 "severity": s.session.severity,
@@ -68,6 +69,7 @@ def load_cache() -> tuple[Status, float] | None:
                 reset_str=week.get("reset_str") or api.format_reset_delta(api._iso(week.get("resets_at"))),
             ),
             ok=True,
+            plan=data.get("plan"),
         )
         return s, age
     except Exception:

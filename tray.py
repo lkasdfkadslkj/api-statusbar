@@ -489,10 +489,10 @@ def _tooltip() -> str:
         )
 
     return (
-        "Claude 사용량 (Pro)\n"
+        "Claude 사용량\n"
         f"5시간:  {s.session.percent}%\n"
         f"주간:   {s.weekly.percent}%\n"
-        f"크레딧: ${s.credit_used:.2f} / ${s.credit_limit:.0f}"
+        f"Claude 플랜: {s.plan or '확인 불가'}"
     )
 
 
@@ -521,17 +521,17 @@ def _mi_weekly(_):
     return f"주간·전체: {s.weekly.percent}%"
 
 
-def _mi_credit(_):
+def _mi_plan(_):
     with _lock:
         s = _state["status"]
     service = _current_service()
     if service == "codex":
-        return f"ChatGPT 플랜: {s.plan.title()} · Codex" if s and s.ok else "Codex · 로그인 상태 확인"
+        return f"ChatGPT 플랜: {s.plan.title() or '확인 불가'}" if s and s.ok else "Codex · 로그인 상태 확인"
     if service == "gemini":
-        return "모델: Gemini Models (공유)"
+        return f"Gemini 플랜: {s.plan or '확인 불가'}" if s and s.ok else "Gemini 플랜: 확인 불가"
     if not s or not s.ok:
-        return "크레딧: -"
-    return f"크레딧: ${s.credit_used:.2f} / ${s.credit_limit:.0f}"
+        return "Claude 플랜: 확인 불가"
+    return f"Claude 플랜: {s.plan or '확인 불가'}"
 
 
 def _open_config(icon, item):
@@ -743,7 +743,7 @@ def main():
         # enabled=True 로 흰 글씨를 유지한다.
         pystray.MenuItem(_mi_session, None, enabled=True),
         pystray.MenuItem(_mi_weekly, None, enabled=True),
-        pystray.MenuItem(_mi_credit, None, enabled=True),
+        pystray.MenuItem(_mi_plan, None, enabled=True),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("모델 선택", model_menu),
         pystray.MenuItem("테마", theme_menu),

@@ -86,3 +86,7 @@ python3 -m venv .venv
 조회 모듈만 확인하려면 `.venv/bin/python codex_api.py`를 실행합니다.
 
 공식 프로토콜: https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt
+
+Claude 상세 메뉴와 툴팁은 크레딧 대신 플랜을 표시합니다. `~/.claude.json`의 계정 메타데이터를 읽으며, 데스크톱 캐시의 조직과 일치하는 경우에만 플랜을 연결합니다. 정보가 없거나 조직이 다르면 `확인 불가`로 표시합니다.
+
+Gemini 상세 메뉴는 Antigravity의 `GetUserStatus`에서 반환하는 구독 이름(예: Google AI Pro)을 표시합니다. 플랜 정보를 읽을 수 없으면 `확인 불가`로 표시하며 쿼터 표시는 유지합니다. Codex의 플랜 줄은 `ChatGPT 플랜: Plus` 형식입니다.

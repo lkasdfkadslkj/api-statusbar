@@ -33,6 +33,7 @@ class Status:
     ok: bool = True
     error: str | None = None
     retry_after: int | None = None
+    plan: str | None = None
 
 
 # language_server 연결 캐시 (csrf_token, port)
@@ -198,6 +199,36 @@ def fetch_quota_summary() -> dict:
         raise e
 
 
+def parse_plan(data: dict) -> str | None:
+    """화면용 구독 이름 우선. 모델/내부 tier 코드로 플랜을 추정하지 않는다."""
+    status = data.get("userStatus")
+    if not isinstance(status, dict):
+        return None
+    tier = status.get("userTier")
+    name = tier.get("name") if isinstance(tier, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        plan_status = status.get("planStatus")
+        info = plan_status.get("planInfo") if isinstance(plan_status, dict) else None
+        name = info.get("planName") if isinstance(info, dict) else None
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def fetch_plan() -> str | None:
+    # 성공한 quota 조회와 동일한 로컬 서버/계정 사용. 플랜 오류는 쿼터 조회와 분리한다.
+    csrf, port = _ls_cache.get("csrf"), _ls_cache.get("port")
+    if not csrf or not port:
+        return None
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+        data=b"{}", headers={"Content-Type": "application/json",
+        "Connect-Protocol-Version": "1", "x-codeium-csrf-token": csrf}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return parse_plan(json.load(response))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def get_status() -> Status:
     """Gemini 5시간 / 주간 잔여 쿼터 상태 반환. 실패 시 ok=False."""
     try:
@@ -249,7 +280,7 @@ def get_status() -> Status:
         elif window == "weekly" or "weekly" in bid or "week" in dname.lower():
             weekly_lim = lim
 
-    return Status(session=session_lim, weekly=weekly_lim, credit_used=0.0, credit_limit=0.0, ok=True)
+    return Status(session=session_lim, weekly=weekly_lim, credit_used=0.0, credit_limit=0.0, ok=True, plan=fetch_plan())
 
 
 if __name__ == "__main__":

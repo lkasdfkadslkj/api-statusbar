@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import token_store
+import claude_plan
 
 CRED_PATH = token_store.CRED_PATH
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -52,6 +53,7 @@ class Status:
     ok: bool = True
     error: str | None = None
     retry_after: int | None = None   # 429 시 서버가 지정한 대기 초
+    plan: str | None = None
 
 
 def _iso(s: str | None) -> datetime | None:
@@ -118,7 +120,7 @@ def get_status() -> Status:
     credit_used = used.get("amount_minor", 0) / (10 ** exp)
     credit_limit = limit.get("amount_minor", 0) / (10 ** limit.get("exponent", 2))
 
-    return Status(session, weekly, credit_used, credit_limit)
+    return Status(session, weekly, credit_used, credit_limit, plan=claude_plan.read_plan())
 
 
 def _none_limit() -> Limit:
@@ -131,7 +133,7 @@ def status_to_dict(s: Status) -> dict:
                 "resets_at": l.resets_at.isoformat() if l.resets_at else None,
                 "is_active": l.is_active}
     return {"session": lim(s.session), "weekly": lim(s.weekly),
-            "credit_used": s.credit_used, "credit_limit": s.credit_limit}
+            "credit_used": s.credit_used, "credit_limit": s.credit_limit, "plan": s.plan}
 
 
 def status_from_dict(d: dict) -> Status:
@@ -139,7 +141,7 @@ def status_from_dict(d: dict) -> Status:
         return Limit(x.get("percent"), x.get("severity", "normal"),
                      _iso(x.get("resets_at")), x.get("is_active", True))
     return Status(lim(d["session"]), lim(d["weekly"]),
-                  d.get("credit_used", 0), d.get("credit_limit", 0))
+                  d.get("credit_used", 0), d.get("credit_limit", 0), plan=d.get("plan"))
 
 
 if __name__ == "__main__":

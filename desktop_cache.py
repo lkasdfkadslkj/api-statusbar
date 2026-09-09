@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from usage_api import Limit, Status
+import claude_plan
 
 def _cache_path() -> Path:
     """Claude 데스크톱 앱의 usage 캐시 파일 경로.
@@ -137,7 +138,8 @@ def read_latest() -> tuple[Status, float] | None:
 
     session = Limit(fh, _sev(fh), None, True)
     weekly = Limit(sd, _sev(sd), None, False)
-    return Status(session, weekly, 0.0, 0.0, ok=True), age
+    plan = claude_plan.read_plan(last["org"]) if last.get("org") else None
+    return Status(session, weekly, 0.0, 0.0, ok=True, plan=plan), age
 
 
 if __name__ == "__main__":
