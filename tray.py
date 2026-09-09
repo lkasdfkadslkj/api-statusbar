@@ -1,4 +1,4 @@
-"""tray.py - Claude 사용량 트레이 앱 (Windows / macOS)
+"""tray.py - Claude / Gemini / ChatGPT Codex 사용량 트레이 앱 (macOS)
 
 /usage 와 동일한 소스(Anthropic OAuth usage 엔드포인트)에서 계정 전체의
 실제 5시간/주간 사용률을 가져와 트레이(Windows) / 메뉴바(macOS)에 표시한다.
@@ -11,6 +11,7 @@ macOS는 pystray가 pyobjc(AppKit)를 통해 NSStatusItem을 그린다.
 from __future__ import annotations
 
 import math
+import logging
 import os
 import subprocess
 import sys
@@ -21,18 +22,24 @@ import pystray
 from PIL import Image, ImageDraw, ImageFont
 
 import config
+import codex_api
 import desktop_cache
 import gemini_api
 import gemini_cache
 import usage_api as api
+
+SERVICES = ("claude", "gemini", "codex")
+SERVICE_NAMES = {"claude": "Claude", "gemini": "Gemini", "codex": "Codex"}
+_fetch_guard = threading.Lock()
+_fetch_context = threading.local()
 
 _state: dict = {"status": None}   # usage_api.Status | gemini_api.Status
 _lock = threading.Lock()
 _stop = threading.Event()
 
 # 서비스별 최신 상태 및 샘플 시각 독립 보관 (모델 전환 시 과거 캐시로 되돌아가는 현상 방지)
-_service_status: dict[str, any] = {"claude": None, "gemini": None}
-_service_sample_ts: dict[str, float] = {"claude": 0.0, "gemini": 0.0}
+_service_status: dict[str, any] = {service: None for service in SERVICES}
+_service_sample_ts: dict[str, float] = {service: 0.0 for service in SERVICES}
 
 # 데스크톱 캐시 우선, 오래됐을 때만 API 폴백(taskbar.py 와 동일한 정책).
 # 폴백 주기 제한과 429 쿨다운은 모듈 전역으로 공유해 워커/수동 새로고침이
@@ -108,9 +115,9 @@ def _theme_mode() -> str:
 
 
 def _current_service() -> str:
-    """설정(config['service']): 'claude' | 'gemini'."""
+    """설정(config['service']): 'claude' | 'gemini' | 'codex'."""
     svc = config.load().get("service", "claude")
-    return svc if svc in ("claude", "gemini") else "claude"
+    return svc if svc in SERVICES else "claude"
 
 
 # 서비스별 브랜드 아이콘 (Claude: sparkle_source.png, Gemini: gemini_source.png)
@@ -228,7 +235,7 @@ def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str, serv
     img = Image.new("RGBA", (width, PILL_H), (0, 0, 0, 0))
 
     gcx, gcy = PAD_X + GLYPH_D / 2, PILL_H / 2
-    glyph_asset = SPARKLE_GEMINI if service == "gemini" else SPARKLE_CLAUDE
+    glyph_asset = {"gemini": SPARKLE_GEMINI, "codex": "openai_source.png"}.get(service, SPARKLE_CLAUDE)
     _paste_sparkle(img, gcx, gcy, GLYPH_D, fg, glyph_asset)
 
     x = PAD_X + GLYPH_D + GAP
@@ -342,11 +349,11 @@ else:
     WideIcon = pystray.Icon
 
 
-def _accept(status, sample_ts: float | None):
+def _accept(status, sample_ts: float | None, service=None):
     """sample_ts 가 현재 서비스의 마지막 샘플보다 새 것일 때만 통과시킨다."""
     if status is None or sample_ts is None:
         return None
-    service = _current_service()
+    service = service or getattr(_fetch_context, "service", _current_service())
     last_ts = _service_sample_ts.get(service, 0.0)
     if sample_ts < last_ts:
         return None
@@ -358,8 +365,10 @@ def _accept(status, sample_ts: float | None):
 
 
 def _fetch_status():
-    """선택된 서비스(Claude / Gemini)에 맞춰 사용량 상태 조회."""
+    """선택된 서비스(Claude / Gemini / Codex)에 맞춰 사용량 상태 조회."""
     service = _current_service()
+    if service == "codex":
+        return _accept(codex_api.get_status(), time.time(), "codex")
     if service == "gemini":
         global _gemini_retry_until, _gemini_backoff
         now = time.time()
@@ -420,6 +429,10 @@ def _fetch_status():
 
 def _apply_status(icon: pystray.Icon | None, s) -> None:
     service = _current_service()
+    if getattr(_fetch_context, "service", service) != service:
+        return
+    if s is not None and (isinstance(s, codex_api.Status) != (service == "codex")):
+        return
     with _lock:
         prev_s = _service_status.get(service)
         # 실패(not s.ok) 시 이전의 유효한(ok) 상태가 이미 있다면 화면을 비우지 않고 수치 유지
@@ -441,32 +454,38 @@ def _apply_status(icon: pystray.Icon | None, s) -> None:
         icon.icon = render_pill(None, None, mode, service)
     icon.title = _tooltip()
     icon.update_menu()
+    logging.info("%s | %s", SERVICE_NAMES[service], icon.title.replace("\n", " | "))
 
 
 def refresh(icon: pystray.Icon | None = None):
-    s = _fetch_status()
-    if s is None:
-        return
-    _apply_status(icon, s)
+    with _fetch_guard:
+        service = _current_service()
+        _fetch_context.service = service
+        try:
+            s = _fetch_status()
+            if s is not None and service == _current_service():
+                _apply_status(icon, s)
+        finally:
+            del _fetch_context.service
 
 
 def _tooltip() -> str:
     with _lock:
         s = _state["status"]
     service = _current_service()
-    name = "Gemini" if service == "gemini" else "Claude"
+    name = SERVICE_NAMES[service]
     if s is None:
         return f"{name} 사용량 (로딩중…)"
     if not s.ok:
         return f"{name} 사용량\n오류: {s.error}"
 
-    if service == "gemini":
+    if service in ("gemini", "codex"):
         r5 = f" (리셋: {s.session.reset_str})" if getattr(s.session, "reset_str", None) else ""
         rw = f" (리셋: {s.weekly.reset_str})" if getattr(s.weekly, "reset_str", None) else ""
         return (
-            "Gemini 사용량\n"
-            f"5시간:  {s.session.percent}%{r5}\n"
-            f"주간:   {s.weekly.percent}%{rw}"
+            f"{name} 사용량\n"
+            f"5시간:  {_fmt_pct(s.session.percent)}{r5}\n"
+            f"주간:   {_fmt_pct(s.weekly.percent)}{rw}"
         )
 
     return (
@@ -484,9 +503,9 @@ def _mi_session(_):
     service = _current_service()
     if not s or not s.ok:
         return "5시간: -"
-    if service == "gemini":
+    if service in ("gemini", "codex"):
         r = f" ({s.session.reset_str})" if getattr(s.session, "reset_str", None) else ""
-        return f"5시간 제한: {s.session.percent}%{r}"
+        return f"5시간 제한: {_fmt_pct(s.session.percent)}{r}"
     return f"5시간 제한: {s.session.percent}%"
 
 
@@ -496,9 +515,9 @@ def _mi_weekly(_):
     service = _current_service()
     if not s or not s.ok:
         return "주간: -"
-    if service == "gemini":
+    if service in ("gemini", "codex"):
         r = f" ({s.weekly.reset_str})" if getattr(s.weekly, "reset_str", None) else ""
-        return f"주간·전체: {s.weekly.percent}%{r}"
+        return f"주간·전체: {_fmt_pct(s.weekly.percent)}{r}"
     return f"주간·전체: {s.weekly.percent}%"
 
 
@@ -506,6 +525,8 @@ def _mi_credit(_):
     with _lock:
         s = _state["status"]
     service = _current_service()
+    if service == "codex":
+        return f"ChatGPT 플랜: {s.plan.title()} · Codex" if s and s.ok else "Codex · 로그인 상태 확인"
     if service == "gemini":
         return "모델: Gemini Models (공유)"
     if not s or not s.ok:
@@ -527,9 +548,15 @@ def _open_config(icon, item):
 MANUAL_FRESH_AFTER = 120  # 수동 새로고침에서 "캐시가 신선하다"고 볼 기준(초)
 
 
-def _refresh_now(icon):
+def _refresh_now_impl(icon):
     """수동 새로고침."""
     service = _current_service()
+    if service == "codex":
+        s = codex_api.get_status(force=True)
+        _accept(s, time.time(), "codex")
+        if _current_service() == "codex":
+            _apply_status(icon, s)
+        return
     if service == "gemini":
         global _gemini_retry_until, _gemini_backoff
         now = time.time()
@@ -582,6 +609,15 @@ def _refresh_now(icon):
         _retry_until = time.time() + s.retry_after
 
 
+def _refresh_now(icon):
+    with _fetch_guard:
+        _fetch_context.service = _current_service()
+        try:
+            _refresh_now_impl(icon)
+        finally:
+            del _fetch_context.service
+
+
 def _do_refresh(icon, item):
     threading.Thread(target=_refresh_now, args=(icon,), daemon=True).start()
 
@@ -601,6 +637,7 @@ def _set_service(name: str):
             _apply_status(icon, mem_s)
         else:
             # 2순위: 최초 실행 등 메모리에 없으면 디스크 캐시 읽기
+            _apply_status(icon, None)
             if name == "gemini":
                 cached = gemini_cache.load_cache()
                 if cached is not None:
@@ -608,7 +645,7 @@ def _set_service(name: str):
                     with _lock:
                         _service_status["gemini"] = cached[0]
                     _apply_status(icon, cached[0])
-            else:
+            elif name == "claude":
                 cached = desktop_cache.read_latest()
                 if cached is not None:
                     _service_sample_ts["claude"] = time.time() - cached[1]
@@ -632,7 +669,9 @@ def _set_theme(name: str):
         cfg = config.load()
         cfg["theme"] = name
         config.save(cfg)
-        refresh(icon)          # 아이콘 색상 즉시 반영
+        with _lock:
+            status = _state["status"]
+        _apply_status(icon, status)  # 네트워크 조회 없이 테마 즉시 반영
         icon.update_menu()     # 체크 표시 즉시 반영
     return handler
 
@@ -667,17 +706,28 @@ def _worker(icon: pystray.Icon):
 
 def _toggle_service(icon):
     current = _current_service()
-    next_svc = "gemini" if current == "claude" else "claude"
+    next_svc = SERVICES[(SERVICES.index(current) + 1) % len(SERVICES)]
     _set_service(next_svc)(icon, None)
 
 
 def main():
+    import argparse
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    parser = argparse.ArgumentParser(description="AI 구독 사용량 메뉴바")
+    parser.add_argument("--service", choices=SERVICES)
+    args = parser.parse_args()
     config.ensure_file()
+    if args.service:
+        cfg = config.load()
+        cfg["service"] = args.service
+        config.save(cfg)
     model_menu = pystray.Menu(
         pystray.MenuItem("Claude", _set_service("claude"),
                          checked=_service_checked("claude"), radio=True),
         pystray.MenuItem("Gemini", _set_service("gemini"),
                          checked=_service_checked("gemini"), radio=True),
+        pystray.MenuItem("Codex", _set_service("codex"),
+                         checked=_service_checked("codex"), radio=True),
     )
     theme_menu = pystray.Menu(
         pystray.MenuItem("자동(시스템 설정 따름)", _set_theme("auto"),
@@ -704,7 +754,7 @@ def main():
     icon = WideIcon(
         "api_statusbar",
         icon=render_pill(None, None, _theme_mode(), _current_service()),
-        title=f"{'Gemini' if _current_service() == 'gemini' else 'Claude'} 사용량 (로딩중…)",
+        title=f"{SERVICE_NAMES[_current_service()]} 사용량 (로딩중…)",
         menu=menu,
         on_double_click=_toggle_service,
     )

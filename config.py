@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 DEFAULTS = {
-    "service": "claude",        # 사용 서비스/모델: claude | gemini
+    "service": "claude",        # 사용 서비스/모델: claude | gemini | codex
     # --- 데이터 소스 (taskbar.py) ---
     # 1순위: Claude 데스크톱 앱의 로컬 usage 캐시(API 호출 0회, ~5분마다 자동 갱신).
     # 데스크톱 앱이 꺼져 있어 캐시가 오래되면 /usage 엔드포인트로 폴백.

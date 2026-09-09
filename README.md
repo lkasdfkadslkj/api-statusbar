@@ -1,6 +1,6 @@
 # api-statusbar
 
-macOS 메뉴바에 **Claude & Gemini**의 5시간 / 주간 사용률을 실시간으로 표시하는 위젯.
+macOS 메뉴바에 **Claude / Gemini / ChatGPT(Codex)**의 5시간 / 주간 사용률을 실시간으로 표시하는 위젯.
 
 ```
 ✳ 15%  2%   (Claude 모드)
@@ -12,7 +12,7 @@ macOS 메뉴바에 **Claude & Gemini**의 5시간 / 주간 사용률을 실시�
 ## 특징
 
 - **Claude & Gemini 멀티 모델 지원**: 
-  - **아이콘 더블클릭**: 상단 메뉴바 아이콘을 더블클릭하면 `Claude ↔ Gemini`가 즉시 전환됩니다 (1회 클릭 시 상세 메뉴 표시).
+  - **아이콘 더블클릭**: 상단 메뉴바 아이콘을 더블클릭하면 `Claude → Gemini → Codex → Claude`가 즉시 전환됩니다 (1회 클릭 시 상세 메뉴 표시).
   - 트레이 메뉴의 **"모델 선택"** 탭에서도 언제든 전환 가능.
 - **Claude 플랜 사용량 추적**:
   - Pro / Max 구독자 사용 가능 (`/usage` 화면과 동일한 5시간/주간 사용률).
@@ -63,3 +63,26 @@ macOS 메뉴바에 **Claude & Gemini**의 5시간 / 주간 사용률을 실시�
 - `config.py` — 설정 로드/저장 관리
 - `sparkle_source.png` / `gemini_source.png` — 메뉴바 렌더링용 브랜드 아이콘 알파 마스크
 - `icon_gemini_50_50_black_gemini_bg.icns` — macOS 앱 번들 아이콘
+
+## Codex 모드
+
+- Codex 앱 또는 CLI에서 ChatGPT 구독 계정으로 로그인하면 자동으로 연결됩니다.
+- 공식 `codex app-server`의 `account/rateLimits/read`로 **Codex 5시간 / 7일 사용률**을 읽습니다. 일반 ChatGPT 대화 메시지 한도나 API 과금 사용량과는 다릅니다.
+- `usedPercent`를 표시하며 리셋까지 남은 시간과 구독 플랜은 메뉴에서 확인할 수 있습니다. 제공되지 않는 한도는 `--`로 표시합니다.
+- 60초 메모리 캐시와 오류 시 최대 5분 재시도 간격을 적용합니다. 마지막 수치가 남아 있어도 조회 실패는 툴팁에 표시됩니다.
+- 인증과 갱신은 설치된 Codex에 위임하며 이 앱은 토큰을 읽거나 저장하지 않습니다. 모델 호출이나 대화 생성은 하지 않습니다.
+- CLI 경로는 PATH와 `/Applications`, `~/Applications`의 Codex/ChatGPT 앱에서 찾습니다. 필요한 경우 `CODEX_BINARY`에 실행 파일 경로를 지정할 수 있습니다.
+- `openai.svg`를 변환한 `openai_source.png`를 기존 아이콘과 동일한 알파 마스크 방식으로 렌더링합니다.
+
+로컬 실행 (배포/앱 설치 없음):
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python tray.py --service codex
+```
+
+종료는 메뉴바 아이콘의 **종료** 메뉴를 사용합니다. `--service` 선택은 기존 설정 파일에 저장됩니다.
+조회 모듈만 확인하려면 `.venv/bin/python codex_api.py`를 실행합니다.
+
+공식 프로토콜: https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt
