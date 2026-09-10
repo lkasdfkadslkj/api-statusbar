@@ -1,4 +1,4 @@
-"""taskbar.py - Claude 사용량을 작업표시줄 위에 얹어 표시 (Windows 11).
+"""taskbar.py - Claude/Gemini/Codex 사용량을 작업표시줄 위에 표시 (Windows 11).
 
 Win11은 작업표시줄 툴바(Deskband) API가 없고, 커스텀 창을 작업표시줄의 자식으로
 SetParent 하는 방식은 tkinter에서 불안정하다. 그래서 여기서는 더 견고한 방법을 쓴다:
@@ -12,7 +12,7 @@ SetParent 하는 방식은 tkinter에서 불안정하다. 그래서 여기서는
 없거나 오래되면(앱 꺼짐) /usage 엔드포인트(usage_api)로 폴백.
 
 실행:  python taskbar.py
-빌드:  pyinstaller --onefile --noconsole --name ClaudeTaskbar taskbar.py
+빌드:  pyinstaller --onefile --noconsole --name LLMUsage taskbar.py
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from ctypes import wintypes
 from datetime import datetime, timezone
 
 import config
+import codex_api
 import desktop_cache
 import gemini_api
 import gemini_cache
@@ -98,6 +99,8 @@ GREEN = "#4bb56a"
 ORANGE = "#e39a2e"
 RED = "#e04b4a"
 GREY = "#8b90a0"
+SERVICES = ("claude", "gemini", "codex")
+SERVICE_LABELS = {"claude": "Claude", "gemini": "Gemini", "codex": "Codex"}
 
 # --- 세로 2줄 레이아웃 (px): 5h 위, 7d 아래 ---
 FONT = ("Segoe UI", 8, "bold")
@@ -159,11 +162,13 @@ class TaskbarBar:
             self.cfg["monitor"] = "all"
 
         self._service = self.cfg.get("service", "claude")
-        if self._service not in ("claude", "gemini"):
+        if self._service not in SERVICES:
             self._service = "claude"
 
-        self._service_status: dict[str, any] = {"claude": None, "gemini": None}
-        self._service_sample_ts: dict[str, float] = {"claude": 0.0, "gemini": 0.0}
+        self._service_status = dict.fromkeys(SERVICES)
+        self._service_sample_ts = dict.fromkeys(SERVICES, 0.0)
+        self._codex_fetch_lock = threading.Lock()
+        self._codex_next_fetch = 0.0
         self._gemini_retry_until = 0.0
         self._gemini_backoff = 10.0
 
@@ -188,6 +193,11 @@ class TaskbarBar:
             self._service_status["gemini"] = g_cached[0]
             self._service_sample_ts["gemini"] = time.time() - g_cached[1]
 
+        c_cached = codex_api.load_cache()
+        if c_cached:
+            self._service_status["codex"] = c_cached[0]
+            self._service_sample_ts["codex"] = time.time() - c_cached[1]
+
         self._good = self._service_status.get(self._service)  # 마지막 성공 Status
         sample_ts = self._service_sample_ts.get(self._service, 0.0)
         current_age = (time.time() - sample_ts) if sample_ts > 0 else 0.0
@@ -202,6 +212,7 @@ class TaskbarBar:
         self._stop = threading.Event()
 
         self.root = tk.Tk()
+        self.root.title("LLMUsage")
         self.root.withdraw()   # 안 보이는 홀더. 실제 표시는 작업표시줄별 오버레이 창.
         # 잘못된 색 문자열이면 Canvas 생성 시 TclError 로 죽으므로 미리 검증.
         self.bg = self.cfg.get("taskbar_bg", BG)
@@ -211,6 +222,12 @@ class TaskbarBar:
             self.bg = BG
 
         self.menu = tk.Menu(self.root, tearoff=0)
+        self.model_menu = tk.Menu(self.menu, tearoff=0)
+        self.model_var = tk.StringVar(master=self.root, value=self._service)
+        for service in SERVICES:
+            self.model_menu.add_radiobutton(
+                label=SERVICE_LABELS[service], variable=self.model_var, value=service,
+                command=lambda svc=service: self._select_model(svc))
         self._update_menu()
 
         self.panels = {}        # {작업표시줄 hwnd: (win, canvas)}
@@ -332,14 +349,16 @@ class TaskbarBar:
             # 429 쿨다운(_retry_until)은 서버가 정한 것이라 그대로 지킨다.
             if now - seen > check * 3 + 60:
                 self._last_fallback = 0.0
+                self._codex_next_fetch = 0.0
             seen = now
 
-    def _toggle_model(self):
-        next_svc = "gemini" if self._service == "claude" else "claude"
-        self._service = next_svc
-        self.cfg["service"] = next_svc
+    def _select_model(self, next_svc):
+        if next_svc not in SERVICES or next_svc == self._service:
+            return
 
         with self._lock:
+            self._service = next_svc
+            self.cfg["service"] = next_svc
             # 기존 플래시 메시지 즉시 제거하여 숫자가 가려지지 않게 함
             self._flash_text = None
             self._flash_until = 0.0
@@ -354,6 +373,8 @@ class TaskbarBar:
                 # 2순위: 디스크 캐시 즉시 복원
                 if next_svc == "gemini":
                     cached = gemini_cache.load_cache()
+                elif next_svc == "codex":
+                    cached = codex_api.load_cache()
                 else:
                     cached = desktop_cache.read_latest()
                 if cached is not None and cached[0].ok:
@@ -367,6 +388,9 @@ class TaskbarBar:
                     self._stale = False
                     self._err = None
 
+            sample_ts = self._service_sample_ts.get(next_svc, 0.0)
+            self._stale = self._good is not None and time.time() - sample_ts >= desktop_cache.DIM_AFTER
+
         # 클릭한 바로 그 순간 0.001초만에 즉각 화면 다시 그리기!
         self._redraw()
         threading.Thread(target=config.save, args=(self.cfg,), daemon=True).start()
@@ -376,7 +400,9 @@ class TaskbarBar:
 
     def _fetch_latest_silent(self):
         svc = self._service
-        if svc == "gemini":
+        if svc == "codex":
+            self._fetch_codex()
+        elif svc == "gemini":
             self._gemini_retry_until = 0.0
             now = time.time()
             s = gemini_api.get_status()
@@ -387,7 +413,7 @@ class TaskbarBar:
                     self._service_status["gemini"] = s
                     self._service_sample_ts["gemini"] = now
                 if self._service == "gemini":
-                    self._set(s, source="api")
+                    self._set(s, source="api", service="gemini")
             else:
                 self._gemini_retry_until = now + self._gemini_backoff
                 self._gemini_backoff = min(self._gemini_backoff * 2, 120.0)
@@ -400,7 +426,7 @@ class TaskbarBar:
                     self._service_status["claude"] = s
                     self._service_sample_ts["claude"] = now - cached[1]
                 if self._service == "claude":
-                    self._set(s, source="desktop")
+                    self._set(s, source="desktop", service="claude")
                 return
             s = api.get_status()
             if s.ok:
@@ -408,11 +434,13 @@ class TaskbarBar:
                     self._service_status["claude"] = s
                     self._service_sample_ts["claude"] = now
                 if self._service == "claude":
-                    self._set(s, source="api")
+                    self._set(s, source="api", service="claude")
 
     def _worker_once(self, interval):
         """워커 1회 사이클. 예외는 호출자(_worker)가 흡수한다."""
-        if self._service == "gemini":
+        if self._service == "codex":
+            self._fetch_codex()
+        elif self._service == "gemini":
             self._worker_once_gemini(interval)
         else:
             self._worker_once_claude(interval)
@@ -425,7 +453,7 @@ class TaskbarBar:
                 self._service_status["claude"] = s
                 self._service_sample_ts["claude"] = time.time() - age
             if self._service == "claude":
-                self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER)
+                self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER, service="claude")
             if age < desktop_cache.STALE_AFTER:
                 return            # 충분히 신선 → API 를 건드리지 않음
         # 폴백: 데스크톱 캐시가 없거나(앱 미실행) 오래됨. 쿨다운/한도 준수.
@@ -441,7 +469,7 @@ class TaskbarBar:
                 self._service_status["claude"] = s
                 self._service_sample_ts["claude"] = now
             if self._service == "claude":
-                self._set(s, source="api")
+                self._set(s, source="api", service="claude")
         elif s.retry_after:       # 429: 쿨다운만 기록, 표시 중인 값은 유지
             with self._lock:
                 self._retry_until = time.time() + s.retry_after
@@ -455,7 +483,7 @@ class TaskbarBar:
                 self._service_status["gemini"] = s
                 self._service_sample_ts["gemini"] = now - age
             if self._service == "gemini" and self._good is None:
-                self._set(s, source="desktop", stale=age >= gemini_cache.DIM_AFTER)
+                self._set(s, source="desktop", stale=age >= gemini_cache.DIM_AFTER, service="gemini")
             if age < gemini_cache.STALE_AFTER:
                 return
 
@@ -469,16 +497,38 @@ class TaskbarBar:
                 self._service_status["gemini"] = s
                 self._service_sample_ts["gemini"] = now
             if self._service == "gemini":
-                self._set(s, source="api")
+                self._set(s, source="api", service="gemini")
         else:
             self._gemini_retry_until = now + self._gemini_backoff
             self._gemini_backoff = min(self._gemini_backoff * 2, 120.0)
             if cached is not None:
                 if self._service == "gemini":
-                    self._set(cached[0], source="desktop", stale=True)
+                    self._set(cached[0], source="desktop", stale=True, service="gemini")
             else:
                 if self._service == "gemini":
-                    self._set(s, source="api", stale=True)
+                    self._set(s, source="api", stale=True, service="gemini")
+
+    def _fetch_codex(self, manual=False):
+        # 시작/전환/워커/수동 갱신이 겹쳐도 서버 하나만 실행한다.
+        if not self._codex_fetch_lock.acquire(blocking=False):
+            return
+        try:
+            now = time.time()
+            if not manual and now < self._codex_next_fetch:
+                return
+            s = codex_api.get_status()
+            interval = _pos_int(self.cfg.get("poll_seconds"), 900, lo=600)
+            self._codex_next_fetch = time.time() + (interval if s.ok else 60)
+            if s.ok:
+                codex_api.save_cache(s)
+                with self._lock:
+                    self._service_status["codex"] = s
+                    self._service_sample_ts["codex"] = time.time()
+            self._set(s, source="codex", service="codex")
+            if manual and self._service == "codex":
+                self._flash("갱신됨 ✓ (Codex)" if s.ok else f"실패: {s.error}", 6)
+        finally:
+            self._codex_fetch_lock.release()
 
     def _flash(self, text, secs=4):
         with self._lock:
@@ -487,8 +537,11 @@ class TaskbarBar:
 
     def _refresh_now(self):
         self._flash("새로고침…", 10)
+        svc = self._service
         def run():
-            if self._service == "gemini":
+            if svc == "codex":
+                self._fetch_codex(manual=True)
+            elif svc == "gemini":
                 self._refresh_now_gemini()
             else:
                 self._refresh_now_claude()
@@ -505,7 +558,7 @@ class TaskbarBar:
                 self._service_status["gemini"] = s
                 self._service_sample_ts["gemini"] = now
             if self._service == "gemini":
-                self._set(s, source="api")
+                self._set(s, source="api", service="gemini")
                 self._flash("갱신됨 ✓ (Gemini)")
         else:
             self._gemini_retry_until = now + self._gemini_backoff
@@ -513,11 +566,11 @@ class TaskbarBar:
             cached = gemini_cache.load_cache()
             if cached is not None:
                 if self._service == "gemini":
-                    self._set(cached[0], source="desktop", stale=True)
+                    self._set(cached[0], source="desktop", stale=True, service="gemini")
                     self._flash("오프라인 (캐시 표시)", 5)
             else:
                 if self._service == "gemini":
-                    self._set(s, source="api", stale=True)
+                    self._set(s, source="api", stale=True, service="gemini")
                     self._flash(f"실패: {s.error}", 6)
 
     def _refresh_now_claude(self):
@@ -528,7 +581,7 @@ class TaskbarBar:
                 self._service_status["claude"] = s
                 self._service_sample_ts["claude"] = time.time() - cached[1]
             if self._service == "claude":
-                self._set(s, source="desktop")
+                self._set(s, source="desktop", service="claude")
                 self._flash("갱신됨 ✓ (데스크톱 캐시)")
             return
         with self._lock:
@@ -537,7 +590,7 @@ class TaskbarBar:
         if left > 0:
             if cached is not None and not have_value:
                 if self._service == "claude":
-                    self._set(cached[0], source="desktop", stale=True)
+                    self._set(cached[0], source="desktop", stale=True, service="claude")
             self._flash(f"대기중 {int(left // 60) + 1}분", 5)
             return
         s = api.get_status()
@@ -546,7 +599,7 @@ class TaskbarBar:
                 self._service_status["claude"] = s
                 self._service_sample_ts["claude"] = time.time()
         if self._service == "claude":
-            self._set(s, source="api")
+            self._set(s, source="api", service="claude")
             if s.ok:
                 self._flash("갱신됨 ✓")
             elif s.retry_after:
@@ -554,10 +607,12 @@ class TaskbarBar:
             else:
                 self._flash(f"실패: {s.error}", 6)
 
-    def _set(self, s, source="api", stale=False):
+    def _set(self, s, source="api", stale=False, service=None):
         save = False
-        svc = self._service
         with self._lock:
+            svc = service or self._service
+            if svc != self._service:
+                return
             if s.ok:
                 self._good = s
                 self._stale = stale
@@ -572,6 +627,8 @@ class TaskbarBar:
         if save:
             if svc == "gemini":
                 gemini_cache.save_cache(s)
+            elif svc == "codex":
+                codex_api.save_cache(s)
             else:
                 config.save_cache({"ts": time.time(), "data": api.status_to_dict(s)})
         try:
@@ -642,7 +699,7 @@ class TaskbarBar:
             c.create_text(W // 2, H // 2, text=msg, fill=GREY, font=FONT)
         else:
             # 마지막 성공값 표시. 실패 중이면 흐리게(dim).
-            lbl_pfx = "Gemini" if self._service == "gemini" else "Claude"
+            lbl_pfx = SERVICE_LABELS[self._service]
             self._row(c, ROW_Y[0], f"{lbl_pfx} 5h", s.session.percent,
                       s.session.severity, dim=stale)
             self._row(c, ROW_Y[1], f"{lbl_pfx} 7d", s.weekly.percent,
@@ -687,8 +744,9 @@ class TaskbarBar:
         with self._lock:
             s = self._good
             svc = self._service
+            err = self._err
 
-        lbl_pfx = "Gemini" if svc == "gemini" else "Claude"
+        lbl_pfx = SERVICE_LABELS[svc]
         if s and s.ok:
             lbl_5h = self._format_reset_label(s.session, f"{lbl_pfx} 5시간")
             lbl_7d = self._format_reset_label(s.weekly, f"{lbl_pfx} 7일")
@@ -698,8 +756,11 @@ class TaskbarBar:
 
         self.menu.add_command(label=lbl_5h, command=lambda: None)
         self.menu.add_command(label=lbl_7d, command=lambda: None)
+        if svc == "codex" and err:
+            self.menu.add_command(label=err, state="disabled")
         self.menu.add_separator()
-        self.menu.add_command(label="모델 전환하기", command=self._toggle_model)
+        self.model_var.set(svc)
+        self.menu.add_cascade(label="모델 전환하기", menu=self.model_menu)
         self.menu.add_separator()
         self.menu.add_command(label="지금 새로고침", command=self._refresh_now)
         self.menu.add_command(label="설정 파일 열기", command=self._open_config)
@@ -741,6 +802,7 @@ def _claim_single_instance(dev=False):
     k32.CreateMutexW.restype = wintypes.HANDLE
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
                                  wintypes.LPCWSTR]
+    # 이전 실행 파일과 중복 실행되지 않도록 기존 mutex 식별자는 유지한다.
     mutex_name = "ClaudeTaskbar_DevInstance_v1" if dev else "ClaudeTaskbar_SingleInstance_v1"
     h = k32.CreateMutexW(None, False, mutex_name)
     if not h:
