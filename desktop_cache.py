@@ -21,6 +21,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import claude_plan
 from usage_api import Limit, Status
 
 def _cache_path() -> Path:
@@ -136,7 +137,8 @@ def read_latest() -> tuple[Status, float] | None:
 
     session = Limit(fh, _sev(fh), session_reset, True)
     weekly = Limit(sd, _sev(sd), None, False)
-    return Status(session, weekly, 0.0, 0.0, ok=True), age
+    plan = claude_plan.read_plan(last["org"]) if last.get("org") else None
+    return Status(session, weekly, 0.0, 0.0, ok=True, plan=plan), age
 
 
 if __name__ == "__main__":

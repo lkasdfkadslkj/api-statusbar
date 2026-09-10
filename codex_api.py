@@ -143,7 +143,8 @@ def parse_usage(data: dict) -> Status:
     windows = {w.get("windowDurationMins"): w
                for w in (snapshot.get("primary"), snapshot.get("secondary"))
                if isinstance(w, dict)}
-    return Status(_limit(windows.get(300)), _limit(windows.get(10080)), 0, 0)
+    return Status(_limit(windows.get(300)), _limit(windows.get(10080)), 0, 0,
+                  plan=snapshot.get("planType") or None)
 
 
 def get_status() -> Status:

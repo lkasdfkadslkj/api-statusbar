@@ -707,6 +707,15 @@ class TaskbarBar:
 
     # ---- 메뉴/조작 ----
     @staticmethod
+    def _format_plan_label(s, svc):
+        """구독 플랜 표시. Codex는 planType이 소문자로 오므로 title-case로 보정."""
+        lbl_pfx = "ChatGPT" if svc == "codex" else SERVICE_LABELS[svc]
+        plan = s.plan if (s and s.ok and s.plan) else None
+        if plan and svc == "codex":
+            plan = plan.title()
+        return f"{lbl_pfx} 플랜: {plan or '확인 불가'}"
+
+    @staticmethod
     def _format_reset_label(lim, default_lbl):
         if lim is None:
             return f"{default_lbl}: --"
@@ -756,6 +765,7 @@ class TaskbarBar:
 
         self.menu.add_command(label=lbl_5h, command=lambda: None)
         self.menu.add_command(label=lbl_7d, command=lambda: None)
+        self.menu.add_command(label=self._format_plan_label(s, svc), command=lambda: None)
         if svc == "codex" and err:
             self.menu.add_command(label=err, state="disabled")
         self.menu.add_separator()
