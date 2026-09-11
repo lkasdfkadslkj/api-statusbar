@@ -8,7 +8,7 @@ SetParent 하는 방식은 tkinter에서 불안정하다. 그래서 여기서는
 
   … Claude 5h [==== ] 81%   Claude 7d [== ] 45%   [트레이 시계]
 
-데이터 소스: Claude 데스크톱 앱이 5분마다 남기는 로컬 usage 캐시(desktop_cache) 우선,
+데이터 소스: Claude 데스크톱 앱이 15분마다 남기는 로컬 usage 캐시(desktop_cache) 우선,
 없거나 오래되면(앱 꺼짐) /usage 엔드포인트(usage_api)로 폴백.
 
 실행:  python taskbar.py
@@ -326,7 +326,7 @@ class TaskbarBar:
         self.root.after(5000, self._reposition_loop)  # 작업표시줄은 거의 안 움직임
 
     # ---- 데이터 ----
-    # 1순위: Claude 데스크톱 앱이 이미 5분마다 남기는 로컬 캐시(API 호출 0회).
+    # 1순위: Claude 데스크톱 앱이 이미 15분마다 남기는 로컬 캐시(API 호출 0회).
     # 캐시가 없거나 오래됐으면(데스크톱 앱 꺼짐) /usage 엔드포인트로 폴백.
     def _worker(self):
         check = _pos_int(self.cfg.get("desktop_cache_check"), 20, lo=5)

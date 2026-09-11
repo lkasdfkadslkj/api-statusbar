@@ -21,7 +21,7 @@ Gemini 7d [=         ]  3%
   - 우클릭 시 최상단에 현재 모델의 **5시간 및 7일(주간) 사용량과 남은 리셋 시간**이 실시간으로 표시됩니다. (예: `Claude 5시간: 100% (2시간 20분 후)`)
   - Claude, Gemini, Codex 모두 지원합니다.
 - **로컬 캐시 및 Language Server 연동 (API 호출 최소화):**
-  - **Claude:** Claude 데스크톱 앱이 로컬에 남기는 사용량 캐시(`%APPDATA%\Claude\plan-usage-history.json`)를 우선 읽어 API 호출 0회로 동작하며, 앱 미실행 시에만 OAuth usage 엔드포인트로 폴백합니다. 이 엔드포인트만 실제 429(rate limit) 위험이 있어 `poll_seconds`(기본 15분, 최소 600초 권장)로 안전하게 스로틀합니다.
+  - **Claude:** Claude 데스크톱 앱이 로컬에 남기는 사용량 캐시(`%APPDATA%\Claude\plan-usage-history.json`)를 우선 읽어 API 호출 0회로 동작하며, 앱 미실행 시에만 OAuth usage 엔드포인트로 폴백합니다. 이 엔드포인트만 실제 429(rate limit) 위험이 있어 `poll_seconds`(기본 15분, 최소 600초 권장)로 안전하게 스로틀합니다. 참고로 데스크톱 앱 자체도 이 엔드포인트를 15분 간격(벽시계 정렬)으로만 폴링하므로, 로컬 캐시를 아무리 자주 읽어도 원본 데이터가 15분보다 신선할 수는 없습니다.
   - **Gemini:** Google Antigravity의 로컬 `language_server.exe`(127.0.0.1)와 직접 통신합니다. 외부 API 호출이 아니라 429 위험이 없어 `fast_poll_seconds`(기본 60초)마다 갱신하며, 모델 전환 시에는 항상 즉시(`forceRefresh`) 동기화됩니다.
   - **Codex:** 공식 `codex app-server`를 로컬 subprocess로 띄워 `account/rateLimits/read`를 조회합니다. 이것도 로컬 호출이라 429 위험이 없어 `fast_poll_seconds`(기본 60초)마다 갱신하며, 수동 새로고침도 지원합니다. 실패하면 마지막 성공값을 흐리게 유지하고 60초 후 재시도합니다.
 - **별도 로그인 화면 없음:**
