@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import claude_plan
@@ -92,7 +91,7 @@ def _sev(pct: int | None) -> str:
 def read_latest() -> tuple[Status, float] | None:
     """(Status, 샘플 나이(초)) 반환. 파일 없거나 파싱 실패면 None.
 
-    resets_at 은 이 파일에 없으므로 5h는 다음 정시, 7d는 제공하지 않음(None).
+    resets_at 은 이 파일에 없으므로 5h와 7d 모두 제공하지 않음(None).
     """
     last = None
     try:
@@ -128,16 +127,8 @@ def read_latest() -> tuple[Status, float] | None:
         return None
     age = time.time() - ts_s
 
-    # 5h 리셋 시각은 이 파일에 없다: 관측 시각 기준 다음 5시간 정시로 근사.
-    obs = datetime.fromtimestamp(ts_s, tz=timezone.utc)
-    next_reset = obs.replace(minute=0, second=0, microsecond=0)
-    while next_reset <= obs:
-        next_reset += timedelta(hours=1)
-    # 5시간 배수 정시로 맞춤(대략적 근사, 실제 창 경계와 다를 수 있음)
-    hours_to_add = (5 - next_reset.hour % 5) % 5
-    session_reset = next_reset + timedelta(hours=hours_to_add)
-
-    session = Limit(fh, _sev(fh), session_reset, True)
+    # 샘플 시각으로 실제 사용량 창의 리셋 시각을 추정할 수 없다.
+    session = Limit(fh, _sev(fh), None, True)
     weekly = Limit(sd, _sev(sd), None, False)
     plan = claude_plan.read_plan(last["org"]) if last.get("org") else None
     return Status(session, weekly, 0.0, 0.0, ok=True, plan=plan), age

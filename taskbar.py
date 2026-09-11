@@ -167,6 +167,8 @@ class TaskbarBar:
 
         self._service_status = dict.fromkeys(SERVICES)
         self._service_sample_ts = dict.fromkeys(SERVICES, 0.0)
+        self._claude_refresh_lock = threading.Lock()
+        self._last_fallback = 0.0
         self._codex_fetch_lock = threading.Lock()
         self._codex_next_fetch = 0.0
         self._gemini_next_fetch = 0.0
@@ -331,7 +333,6 @@ class TaskbarBar:
     def _worker(self):
         check = _pos_int(self.cfg.get("desktop_cache_check"), 20, lo=5)
         interval = _pos_int(self.cfg.get("poll_seconds"), 900, lo=600)
-        self._last_fallback = 0.0
         seen = time.time()
         # 앱 시작 직후 1회 백그라운드 최신값 동기화
         threading.Thread(target=self._fetch_latest_silent, daemon=True).start()
@@ -420,23 +421,7 @@ class TaskbarBar:
                 self._gemini_retry_until = now + self._gemini_backoff
                 self._gemini_backoff = min(self._gemini_backoff * 2, 120.0)
         else:
-            cached = desktop_cache.read_latest()
-            now = time.time()
-            if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
-                s, _ = cached
-                with self._lock:
-                    self._service_status["claude"] = s
-                    self._service_sample_ts["claude"] = now - cached[1]
-                if self._service == "claude":
-                    self._set(s, source="desktop", service="claude")
-                return
-            s = api.get_status()
-            if s.ok:
-                with self._lock:
-                    self._service_status["claude"] = s
-                    self._service_sample_ts["claude"] = now
-                if self._service == "claude":
-                    self._set(s, source="api", service="claude")
+            self._fetch_claude()
 
     def _worker_once(self, interval):
         """워커 1회 사이클. 예외는 호출자(_worker)가 흡수한다."""
@@ -448,33 +433,58 @@ class TaskbarBar:
             self._worker_once_claude(interval)
 
     def _worker_once_claude(self, interval):
-        cached = desktop_cache.read_latest()
-        if cached is not None:
-            s, age = cached
-            with self._lock:
-                self._service_status["claude"] = s
-                self._service_sample_ts["claude"] = time.time() - age
-            if self._service == "claude":
-                self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER, service="claude")
-            if age < desktop_cache.STALE_AFTER:
-                return            # 충분히 신선 → API 를 건드리지 않음
-        # 폴백: 데스크톱 캐시가 없거나(앱 미실행) 오래됨. 쿨다운/한도 준수.
-        now = time.time()
-        with self._lock:
-            retry_until = self._retry_until
-        if now - self._last_fallback < interval or now < retry_until:
+        self._fetch_claude(interval=interval)
+
+    def _fetch_claude(self, interval=None, manual=False):
+        # 시작/전환/주기/수동 조회가 동일한 락과 호출 제한을 공유한다.
+        if not self._claude_refresh_lock.acquire(blocking=False):
             return
-        self._last_fallback = now
-        s = api.get_status()
-        if s.ok:
+        try:
+            if interval is None:
+                interval = _pos_int(self.cfg.get("poll_seconds"), 900, lo=600)
+            cached = desktop_cache.read_latest()
+            now = time.time()
+            if cached is not None:
+                s, age = cached
+                sample_ts = now - age
+                with self._lock:
+                    newer = (self._service_status["claude"] is None or
+                             sample_ts > self._service_sample_ts["claude"])
+                    if newer:
+                        self._service_status["claude"] = s
+                        self._service_sample_ts["claude"] = sample_ts
+                if newer:
+                    self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER,
+                              service="claude")
+                if age < desktop_cache.STALE_AFTER:
+                    if manual and self._service == "claude":
+                        self._flash("갱신됨 ✓")
+                    return
             with self._lock:
-                self._service_status["claude"] = s
-                self._service_sample_ts["claude"] = now
-            if self._service == "claude":
-                self._set(s, source="api", service="claude")
-        elif s.retry_after:       # 429: 쿨다운만 기록, 표시 중인 값은 유지
+                left = max(self._retry_until, self._last_fallback + interval) - now
+            if left > 0:
+                if manual and self._service == "claude":
+                    self._flash(f"대기중 {int(left // 60) + 1}분", 5)
+                return
+            self._last_fallback = now
+            s = api.get_status()
             with self._lock:
-                self._retry_until = time.time() + s.retry_after
+                if s.ok:
+                    self._service_status["claude"] = s
+                    self._service_sample_ts["claude"] = now
+                elif s.retry_after:
+                    # 조회 도중 다른 서비스로 전환해도 Claude 쿨다운을 보존한다.
+                    self._retry_until = time.time() + s.retry_after
+            self._set(s, source="api", service="claude")
+            if manual and self._service == "claude":
+                if s.ok:
+                    self._flash("갱신됨 ✓")
+                elif s.retry_after:
+                    self._flash(f"한도 초과 · {s.retry_after // 60 + 1}분 후 재시도", 6)
+                else:
+                    self._flash(f"실패: {s.error}", 6)
+        finally:
+            self._claude_refresh_lock.release()
 
     def _worker_once_gemini(self):
         cached = gemini_cache.load_cache()
@@ -579,38 +589,7 @@ class TaskbarBar:
                     self._flash(f"실패: {s.error}", 6)
 
     def _refresh_now_claude(self):
-        cached = desktop_cache.read_latest()
-        if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
-            s, _ = cached
-            with self._lock:
-                self._service_status["claude"] = s
-                self._service_sample_ts["claude"] = time.time() - cached[1]
-            if self._service == "claude":
-                self._set(s, source="desktop", service="claude")
-                self._flash("갱신됨 ✓ (데스크톱 캐시)")
-            return
-        with self._lock:
-            left = self._retry_until - time.time()
-            have_value = self._good is not None
-        if left > 0:
-            if cached is not None and not have_value:
-                if self._service == "claude":
-                    self._set(cached[0], source="desktop", stale=True, service="claude")
-            self._flash(f"대기중 {int(left // 60) + 1}분", 5)
-            return
-        s = api.get_status()
-        with self._lock:
-            if s.ok:
-                self._service_status["claude"] = s
-                self._service_sample_ts["claude"] = time.time()
-        if self._service == "claude":
-            self._set(s, source="api", service="claude")
-            if s.ok:
-                self._flash("갱신됨 ✓")
-            elif s.retry_after:
-                self._flash(f"한도 초과 · {s.retry_after // 60 + 1}분 후 재시도", 6)
-            else:
-                self._flash(f"실패: {s.error}", 6)
+        self._fetch_claude(manual=True)
 
     def _set(self, s, source="api", stale=False, service=None):
         save = False
