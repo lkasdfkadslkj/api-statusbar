@@ -10,7 +10,6 @@ import config
 import gemini_api as api
 from gemini_api import Status
 
-STALE_AFTER = 60 * 60       # 60분
 DIM_AFTER = 24 * 60 * 60    # 24시간
 
 

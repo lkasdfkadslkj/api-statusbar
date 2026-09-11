@@ -14,7 +14,10 @@ DEFAULTS = {
     # 1순위: Claude 데스크톱 앱의 로컬 usage 캐시(API 호출 0회, ~5분마다 자동 갱신).
     # 데스크톱 앱이 꺼져 있어 캐시가 오래되면 /usage 엔드포인트로 폴백.
     "desktop_cache_check": 20,  # 데스크톱 캐시 파일 확인 주기(초). 파일 읽기만 함, 공짜
-    "poll_seconds": 900,        # 폴백(엔드포인트) 조회 주기(초)=15분. 최소 600 권장
+    "poll_seconds": 900,        # Claude 전용: /usage 엔드포인트 폴백 조회 주기(초)=15분.
+                                # 429(rate limit) 실제 위험이 있는 유일한 경로라 최소 600 권장.
+    "fast_poll_seconds": 60,    # Codex/Gemini 전용: 둘 다 로컬 프로세스/로컬 서버 호출이라
+                                # 429 위험이 없어 훨씬 짧게 잡음. 최소 20 권장.
     "primary": "session",     # (트레이용) 아이콘에 표시할 값: session | weekly | max
     "crit_pct": 95,           # 이 % 이상이면 severity 무관 빨강
     # 위젯(widget.py) 전용

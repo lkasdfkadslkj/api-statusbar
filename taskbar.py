@@ -169,6 +169,7 @@ class TaskbarBar:
         self._service_sample_ts = dict.fromkeys(SERVICES, 0.0)
         self._codex_fetch_lock = threading.Lock()
         self._codex_next_fetch = 0.0
+        self._gemini_next_fetch = 0.0
         self._gemini_retry_until = 0.0
         self._gemini_backoff = 10.0
 
@@ -350,6 +351,7 @@ class TaskbarBar:
             if now - seen > check * 3 + 60:
                 self._last_fallback = 0.0
                 self._codex_next_fetch = 0.0
+                self._gemini_next_fetch = 0.0
             seen = now
 
     def _select_model(self, next_svc):
@@ -441,7 +443,7 @@ class TaskbarBar:
         if self._service == "codex":
             self._fetch_codex()
         elif self._service == "gemini":
-            self._worker_once_gemini(interval)
+            self._worker_once_gemini()
         else:
             self._worker_once_claude(interval)
 
@@ -474,7 +476,7 @@ class TaskbarBar:
             with self._lock:
                 self._retry_until = time.time() + s.retry_after
 
-    def _worker_once_gemini(self, interval):
+    def _worker_once_gemini(self):
         cached = gemini_cache.load_cache()
         now = time.time()
         if cached is not None:
@@ -484,12 +486,14 @@ class TaskbarBar:
                 self._service_sample_ts["gemini"] = now - age
             if self._service == "gemini" and self._good is None:
                 self._set(s, source="desktop", stale=age >= gemini_cache.DIM_AFTER, service="gemini")
-            if age < gemini_cache.STALE_AFTER:
-                return
 
-        if now < self._gemini_retry_until:
+        # 로컬 language_server 호출이라 429 위험 없음 → Claude용 poll_seconds가 아니라
+        # 짧은 fast_poll_seconds로 게이트한다(캐시 나이는 여기서 더 이상 기준으로 안 씀).
+        fast_interval = _pos_int(self.cfg.get("fast_poll_seconds"), 60, lo=20)
+        if now < self._gemini_next_fetch or now < self._gemini_retry_until:
             return
         s = gemini_api.get_status()
+        self._gemini_next_fetch = now + fast_interval
         if s.ok:
             self._gemini_backoff = 10.0
             gemini_cache.save_cache(s)
@@ -517,7 +521,8 @@ class TaskbarBar:
             if not manual and now < self._codex_next_fetch:
                 return
             s = codex_api.get_status()
-            interval = _pos_int(self.cfg.get("poll_seconds"), 900, lo=600)
+            # 로컬 codex app-server 프로세스 호출이라 429 위험 없음 → fast_poll_seconds 사용.
+            interval = _pos_int(self.cfg.get("fast_poll_seconds"), 60, lo=20)
             self._codex_next_fetch = time.time() + (interval if s.ok else 60)
             if s.ok:
                 codex_api.save_cache(s)
