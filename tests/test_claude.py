@@ -62,9 +62,37 @@ class ClaudeRefreshTests(unittest.TestCase):
         finally:
             b._claude_refresh_lock.release()
         self.fetch.assert_not_called()
-        for call in calls:
+        for call in calls[:2]:
             call()
         self.fetch.assert_called_once()
+
+    def test_manual_refresh_bypasses_automatic_interval(self):
+        self.bar._worker_once_claude(900)
+        self.now.return_value += 1
+        self.fetch.return_value = status(95)
+        self.bar._refresh_now_claude()
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(self.bar._good.session.percent, 95)
+
+    def test_manual_refresh_fetches_even_with_fresh_desktop_cache(self):
+        self.cache.return_value = (status(10), 30)
+        self.bar._refresh_now_claude()
+        self.fetch.assert_called_once()
+        self.assertEqual(self.bar._good.session.percent, 80)
+
+    def test_429_without_retry_after_blocks_manual_until_cooldown_expires(self):
+        failure = status(None)
+        failure.ok, failure.error = False, "HTTP 429"
+        self.fetch.return_value = failure
+        self.bar._refresh_now_claude()
+        self.now.return_value += 1
+        self.bar._refresh_now_claude()
+        self.fetch.assert_called_once()
+        self.assertIn("대기중", self.bar._flash_text)
+        self.now.return_value += 900
+        self.fetch.return_value = status(90)
+        self.bar._refresh_now_claude()
+        self.assertEqual(self.fetch.call_count, 2)
 
     def test_first_failure_is_visible_and_last_good_is_retained(self):
         failure = status(None)

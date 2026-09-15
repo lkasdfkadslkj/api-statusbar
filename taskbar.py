@@ -436,7 +436,7 @@ class TaskbarBar:
         self._fetch_claude(interval=interval)
 
     def _fetch_claude(self, interval=None, manual=False):
-        # 시작/전환/주기/수동 조회가 동일한 락과 호출 제한을 공유한다.
+        # 모든 조회가 락과 서버 쿨다운을 공유하며 수동 조회는 자동 간격을 건너뛴다.
         if not self._claude_refresh_lock.acquire(blocking=False):
             return
         try:
@@ -456,12 +456,13 @@ class TaskbarBar:
                 if newer:
                     self._set(s, source="desktop", stale=age >= desktop_cache.DIM_AFTER,
                               service="claude")
-                if age < desktop_cache.STALE_AFTER:
-                    if manual and self._service == "claude":
-                        self._flash("갱신됨 ✓")
+                if age < desktop_cache.STALE_AFTER and not manual:
                     return
             with self._lock:
-                left = max(self._retry_until, self._last_fallback + interval) - now
+                next_fetch = self._retry_until
+                if not manual:
+                    next_fetch = max(next_fetch, self._last_fallback + interval)
+                left = next_fetch - now
             if left > 0:
                 if manual and self._service == "claude":
                     self._flash(f"대기중 {int(left // 60) + 1}분", 5)
@@ -472,7 +473,9 @@ class TaskbarBar:
                 if s.ok:
                     self._service_status["claude"] = s
                     self._service_sample_ts["claude"] = now
-                elif s.retry_after:
+                elif s.error == "HTTP 429":
+                    # Retry-After가 없는 429도 수동 재시도로 연속 호출하지 않는다.
+                    s.retry_after = s.retry_after or interval
                     # 조회 도중 다른 서비스로 전환해도 Claude 쿨다운을 보존한다.
                     self._retry_until = time.time() + s.retry_after
             self._set(s, source="api", service="claude")
