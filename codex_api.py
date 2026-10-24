@@ -49,7 +49,10 @@ class Status:
 def find_codex():
     candidates = [os.environ.get("CODEX_BINARY"), shutil.which("codex")]
     for root in (Path('/Applications'), Path.home() / 'Applications'):
-        candidates.extend(str(root / app / 'Contents/Resources/codex') for app in ('Codex.app', 'ChatGPT.app'))
+        for app in ('Codex.app', 'ChatGPT.app'):
+            # 최신 ChatGPT 앱은 codex-cli/bin/ 아래로, 구버전은 Resources/ 바로 아래에 둔다.
+            candidates.append(str(root / app / 'Contents/Resources/codex-cli/bin/codex'))
+            candidates.append(str(root / app / 'Contents/Resources/codex'))
     for candidate in candidates:
         if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
