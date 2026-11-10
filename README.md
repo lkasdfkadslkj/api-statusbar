@@ -16,13 +16,14 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
   - 트레이 메뉴의 **'모델 선택'** 서브메뉴에서도 언제든 선택 전환할 수 있습니다.
 - **메뉴에서 사용량, 리셋 시간, 플랜 확인:**
   - 메뉴 최상단에 현재 모델의 **5시간 및 7일(주간) 사용량과 리셋까지 남은 시간**이 실시간으로 표시됩니다.
+  - Claude 주간 사용량은 **전체 모델 합산 항목**을 표시합니다. 같은 응답에 포함된 모델별 주간 한도로 덮어쓰지 않으며, 전체 항목이 없으면 `seven_day` 값을 사용합니다.
   - 구독 플랜도 함께 표시됩니다: Claude는 `~/.claude.json`의 계정 메타데이터, Gemini는 Antigravity `GetUserStatus`가 반환하는 구독 이름(예: `Google AI Pro`), Codex는 `ChatGPT 플랜: Plus` 형식으로 표시하며, 확인할 수 없으면 `확인 불가`로 표시합니다(이 경우에도 사용량 표시 자체는 유지됩니다).
 - **로컬 캐시 및 로컬 서버 연동 (API 호출 최소화):**
-  - **Claude:** Claude 데스크톱 앱이 로컬에 남기는 사용량 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`)를 우선 읽어 API 호출 0회로 동작하며, 캐시가 오래되면(기본 60분 경과)에만 OAuth usage 엔드포인트로 안전하게 폴백합니다(429 `Retry-After` 준수).
+  - **Claude:** Claude 데스크톱 앱의 로컬 사용량 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`)를 우선 읽고, 10분 이상 갱신되지 않으면 OAuth usage 엔드포인트를 조회합니다(기본 15분 간격, 429 `Retry-After` 준수). Claude 앱이 실행 중이어도 자체 트레이를 최근 열지 않으면 캐시 갱신이 중단될 수 있습니다. 메뉴에 마지막 갱신 시각, 오래된 값 여부, 조회 실패를 표시하며 실패 시 마지막 성공값은 유지합니다.
   - **Gemini:** Google Antigravity의 로컬 Language Server와 직접 통신하며, 지수 백오프(Exponential Backoff)와 로컬 캐싱을 적용해 통신 지연이나 일시 단절 시에도 깜빡임·프리징 없이 동작합니다.
   - **Codex:** 공식 `codex app-server`의 `account/rateLimits/read`로 계정 사용률을 조회합니다. 60초 메모리 캐시를 두며, 실패 시 최대 5분 간격으로 재시도합니다. 제공되지 않는 한도는 `--`로 표시합니다.
 - **별도 로그인 화면 없음:**
-  - Claude: 이미 로그인된 Claude 데스크톱 앱 또는 Claude Code CLI(`~/.claude/.credentials.json`)의 자격증명을 재사용합니다.
+  - Claude: 데스크톱 앱의 사용량 캐시를 읽으며, 직접 API 조회에는 Claude Code CLI의 자격증명(`~/.claude/.credentials.json` 또는 macOS 키체인)을 재사용합니다. 인증 갱신이 거부되면 `claude auth login`으로 다시 로그인한 뒤 위젯에서 새로고침하세요.
   - Gemini: Antigravity가 로그인되어 있으면 실행 중인 로컬 언어 서버를 자동 감지해 즉시 연동됩니다.
   - Codex: 설치된 Codex의 ChatGPT 로그인 세션을 재사용합니다. 인증과 갱신은 Codex에 위임하며, 위젯은 인증 토큰을 직접 읽거나 저장하지 않습니다.
 - **네이티브 macOS 메뉴바 렌더링:**

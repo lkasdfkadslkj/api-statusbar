@@ -1,7 +1,7 @@
 """desktop_cache.py - Claude 데스크톱 앱이 이미 로컬에 남기는 usage 캐시를 읽는다.
 
-Claude 데스크톱 앱(트레이의 GUI 버전)은 켜져 있는 동안 자체적으로
-usage 엔드포인트를 5분(300초)마다 폴링해 아래 파일에 이력을 남긴다:
+Claude 데스크톱 앱은 자체 usage 폴링 결과를 아래 파일에 남긴다.
+실행 중이어도 자체 트레이를 최근 열지 않으면 폴링이 중단될 수 있다:
 
   Windows: %APPDATA%/Claude/plan-usage-history.json
   macOS:   ~/Library/Application Support/Claude/plan-usage-history.json
@@ -9,10 +9,9 @@ usage 엔드포인트를 5분(300초)마다 폴링해 아래 파일에 이력을
                             "u":{"fh":<5h %>,"sd":<7d %>}}, ...]}
 
 이 파일을 읽기만 하면 우리가 엔드포인트를 직접 호출할 필요가 없다.
-API 호출 0회, rate limit 걱정 없음, 데스크톱 앱이 갱신하는 주기(~5분)로 신선.
+캐시 읽기 자체는 API를 호출하지 않는다. 샘플 시각으로 신선도를 판단한다.
 
-데스크톱 앱이 꺼져 있으면 파일이 갱신되지 않는다 - 그 경우 taskbar.py 가
-usage_api.py 로 폴백한다(오래된 샘플로 판단).
+캐시가 오래되면 tray.py가 usage_api.py로 폴백한다.
 """
 from __future__ import annotations
 
@@ -43,12 +42,9 @@ def _cache_path() -> Path:
 
 CACHE_PATH = _cache_path()
 
-# 이보다 오래되면 데스크톱 앱이 꺼진 것으로 보고 API 폴백을 '시도'하는 기준.
-# (유휴/절전 중엔 이 기기 사용량이 안 늘므로 값은 그대로 유효 → 넉넉히 60분)
-STALE_AFTER = 60 * 60
-# 이보다 오래된 값만 '오래됨'으로 흐리게(dim) 표시. 5시간 창이 리셋됐을 수 있는
-# 구간부터는 값이 실제와 다를 수 있으므로 그때만 신뢰도를 낮춰 보여준다.
-DIM_AFTER = 3 * 60 * 60
+# 앱이 실행 중이어도 트레이를 열지 않으면 캐시 폴링이 중단될 수 있다.
+# 다른 기기의 사용량도 변하므로 10분 뒤에는 API 조회를 시도한다.
+STALE_AFTER = 10 * 60
 
 
 TAIL_BYTES = 4096   # 마지막 샘플 하나를 담기에 충분한 꼬리 크기

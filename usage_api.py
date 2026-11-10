@@ -109,9 +109,20 @@ def get_status() -> Status:
         return Status(_none_limit(), _none_limit(), 0, 0,
                       ok=False, error=str(e)[:80])
 
-    by_group = {l.get("group"): l for l in (data.get("limits") or [])}
+    limits = [l for l in (data.get("limits") or []) if isinstance(l, dict)]
+    by_group = {l.get("group"): l for l in limits}
     session = _limit_from(data.get("five_hour"), by_group.get("session"))
-    weekly = _limit_from(data.get("seven_day"), by_group.get("weekly"))
+    # weekly_all / weekly_scoped는 같은 group="weekly"를 사용한다.
+    # 모델별 값이 전체 사용량을 덮어쓰지 않게 한다. is_active=False여도 사용량은 유효하다.
+    weekly_all = next((l for l in limits
+                       if l.get("kind") == "weekly_all" and not l.get("scope")), None)
+    if weekly_all is None:
+        # 구형 응답에는 kind / scope가 없다. 알려진 전체 항목만 사용한다.
+        weekly_all = next((l for l in limits
+                           if l.get("group") == "weekly"
+                           and l.get("kind") in (None, "weekly")
+                           and not l.get("scope")), None)
+    weekly = _limit_from(data.get("seven_day"), weekly_all)
 
     spend = data.get("spend") or {}
     used = (spend.get("used") or {})

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 
 import pystray
 from PIL import Image, ImageDraw, ImageFont
@@ -46,6 +47,8 @@ _service_sample_ts: dict[str, float] = {service: 0.0 for service in SERVICES}
 # 동시에 API 를 두들기지 않게 한다.
 _last_fallback = 0.0
 _retry_until = 0.0
+_claude_error: str | None = None
+_claude_error_ts = 0.0
 # Gemini 연결 실패 시 점진적 백오프 (불필요한 ps -A/lsof 반복 방지)
 _gemini_retry_until = 0.0
 _gemini_backoff = 10.0
@@ -343,8 +346,15 @@ if sys.platform == "darwin":
                 self._icon.width / SCALE, self._icon.height / SCALE))
             image.setTemplate_(bool(self._icon.info.get("is_template", False)))
             self._icon_image = image
-            self._status_item.button().setImage_(image)
             self._last_pil_icon = self._icon
+            # 워커 스레드에서 setImage_ 하면 AppKit 이 메뉴바 아이템 폭을 다시 계산하지
+            # 않을 때가 있어, 값이 길어지면 그림이 옆 아이콘을 덮는다. 항상 메인 스레드에서.
+            button = self._status_item.button()
+            if Foundation.NSThread.isMainThread():
+                button.setImage_(image)
+            else:
+                AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(
+                    lambda: button.setImage_(image))
 else:
     WideIcon = pystray.Icon
 
@@ -402,29 +412,42 @@ def _fetch_status():
             return None
         return _accept(s, now)
 
-    # --- 기존 Claude 로직 유지 ---
-    global _last_fallback, _retry_until
-    cached = desktop_cache.read_latest()
-    cached_ts = time.time() - cached[1] if cached is not None else None
+    return _fetch_claude()
 
-    if cached is not None and cached[1] < desktop_cache.STALE_AFTER:
-        return _accept(cached[0], cached_ts)
 
+def _fetch_claude(force=False):
+    """수동/자동 조회가 캐시, 오류, 재시도 시각을 함께 관리한다."""
+    global _last_fallback, _retry_until, _claude_error, _claude_error_ts
     now = time.time()
+    cached = desktop_cache.read_latest()
+    cached_ts = now - cached[1] if cached is not None else None
+    accepted = _accept(cached[0], cached_ts, "claude") if cached else None
+    if accepted is not None and cached_ts > _claude_error_ts:
+        _claude_error = None
+    with _lock:
+        previous = _service_status.get("claude")
+
+    fresh_after = MANUAL_FRESH_AFTER if force else desktop_cache.STALE_AFTER
+    if cached is not None and cached[1] < fresh_after:
+        return previous
+
     poll = config.load().get("poll_seconds", 900)
-    if now - _last_fallback < poll or now < _retry_until:
-        return _accept(cached[0], cached_ts) if cached is not None else None
+    if now < _retry_until or (not force and now - _last_fallback < poll):
+        return previous
 
     _last_fallback = now
     s = api.get_status()
     if s.ok:
-        return _accept(s, now)
+        _claude_error = None
+        _retry_until = 0.0
+        return _accept(s, now, "claude")
+    _claude_error = s.error or "사용량 조회 실패"
+    _claude_error_ts = time.time()
     if s.retry_after:
-        _retry_until = time.time() + s.retry_after
-    # API 폴백도 실패했으면 오래된 캐시라도 있는 게 아무 값도 없는 것보다 낫다.
-    if cached is not None:
-        return _accept(cached[0], cached_ts)
-    return _accept(s, now)
+        _retry_until = _claude_error_ts + s.retry_after
+    # 마지막 성공값은 유지하되 오류와 데이터 시각을 별도로 표시한다.
+    # 실패 시각으로 샘플 시각을 덮어쓰면 뒤늦게 도착한 캐시가 거부된다.
+    return previous if previous is not None else s
 
 
 def _apply_status(icon: pystray.Icon | None, s) -> None:
@@ -492,11 +515,29 @@ def _tooltip() -> str:
         "Claude 사용량\n"
         f"5시간:  {s.session.percent}%\n"
         f"주간:   {s.weekly.percent}%\n"
-        f"Claude 플랜: {s.plan or '확인 불가'}"
+        f"Claude 플랜: {s.plan or '확인 불가'}\n"
+        f"{_mi_update(None)}"
     )
 
 
 # ---- 메뉴 (동적 텍스트) ----
+def _mi_update(_):
+    ts = _service_sample_ts.get("claude", 0.0)
+    if ts:
+        age = max(0, time.time() - ts)
+        stamp = datetime.fromtimestamp(ts).astimezone().strftime("%m/%d %H:%M")
+        text = f"마지막 갱신: {stamp} · {int(age // 60)}분 전"
+        if age >= desktop_cache.STALE_AFTER:
+            text += " · 오래된 값"
+    else:
+        text = "사용량 갱신 대기 중"
+    if _claude_error:
+        text += f" · 조회 실패: {_claude_error}"
+    if time.time() < _retry_until:
+        text += f" · {math.ceil((_retry_until - time.time()) / 60)}분 후 재시도"
+    return text
+
+
 def _mi_session(_):
     with _lock:
         s = _state["status"]
@@ -583,30 +624,7 @@ def _refresh_now_impl(icon):
                     _apply_status(icon, s)
         return
 
-    # --- 기존 Claude 로직 유지 ---
-    global _retry_until
-    cached = desktop_cache.read_latest()
-    if cached is not None and cached[1] < MANUAL_FRESH_AFTER:
-        cached_ts = time.time() - cached[1]
-        if cached_ts >= _service_sample_ts.get("claude", 0.0):
-            _service_sample_ts["claude"] = cached_ts
-            with _lock:
-                _service_status["claude"] = cached[0]
-            _apply_status(icon, cached[0])
-            return
-
-    if time.time() < _retry_until:
-        return
-
-    now = time.time()
-    s = api.get_status()
-    if s.ok:
-        _service_sample_ts["claude"] = now
-        with _lock:
-            _service_status["claude"] = s
-        _apply_status(icon, s)
-    elif s.retry_after:
-        _retry_until = time.time() + s.retry_after
+    _apply_status(icon, _fetch_claude(force=True))
 
 
 def _refresh_now(icon):
@@ -744,6 +762,8 @@ def main():
         pystray.MenuItem(_mi_session, None, enabled=True),
         pystray.MenuItem(_mi_weekly, None, enabled=True),
         pystray.MenuItem(_mi_plan, None, enabled=True),
+        pystray.MenuItem(_mi_update, None, enabled=True,
+                         visible=lambda item: _current_service() == "claude"),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("모델 선택", model_menu),
         pystray.MenuItem("테마", theme_menu),
