@@ -49,7 +49,8 @@ _last_fallback = 0.0
 _retry_until = 0.0
 _claude_error: str | None = None
 _claude_error_ts = 0.0
-# Gemini 연결 실패 시 점진적 백오프 (불필요한 ps -A/lsof 반복 방지)
+# Gemini 연결 실패 시 점진적 백오프 및 자동 조회 간격 관리
+_last_gemini_fetch = 0.0
 _gemini_retry_until = 0.0
 _gemini_backoff = 10.0
 _gemini_error: str | None = None
@@ -389,8 +390,8 @@ def _fetch_status():
 
 
 def _fetch_gemini(force=False):
-    """수동/자동 Gemini 조회가 캐시, 오류, 백오프를 함께 관리한다."""
-    global _gemini_retry_until, _gemini_backoff, _gemini_error, _gemini_error_ts
+    """수동/자동 Gemini 조회가 캐시, 오류, 백오프, 계정 전환을 함께 관리한다."""
+    global _last_gemini_fetch, _gemini_retry_until, _gemini_backoff, _gemini_error, _gemini_error_ts
     now = time.time()
     cached = gemini_cache.load_cache()
     cached_ts = now - cached[1] if cached is not None else None
@@ -403,18 +404,33 @@ def _fetch_gemini(force=False):
         with _lock:
             previous = _service_status.get("gemini")
 
-    if not force and now < _gemini_retry_until:
-        if previous is not None:
+    poll = config.load().get("gemini_poll_seconds", 300)
+    if not force:
+        if now < _gemini_retry_until:
+            if previous is not None:
+                return previous
+            if _gemini_error:
+                return gemini_api.Status(
+                    gemini_api._none_limit(), gemini_api._none_limit(),
+                    ok=False, error=_gemini_error,
+                )
+            return None
+        if previous is not None and now - _last_gemini_fetch < poll:
             return previous
-        if _gemini_error:
-            return gemini_api.Status(
-                gemini_api._none_limit(), gemini_api._none_limit(),
-                ok=False, error=_gemini_error,
-            )
-        return None
 
     s = gemini_api.get_status()
     if s.ok:
+        # 동일 계정에서 일시적으로 plan_tier만 늦게 온 경우 기존 플랜을 유지하되,
+        # 계정이 바뀌었으면 이전 계정의 플랜을 절대 이어받지 않는다.
+        if (
+            s.plan is None
+            and previous is not None
+            and previous.plan
+            and s.account
+            and s.account == previous.account
+        ):
+            s.plan = previous.plan
+        _last_gemini_fetch = now
         _gemini_error = None
         _gemini_retry_until = 0.0
         _gemini_backoff = 10.0  # 성공 시 백오프 초기화

@@ -54,7 +54,7 @@ app = BUNDLE(
     info_plist={
         'LSUIElement': True,   # Dock 아이콘 숨김 - 메뉴바 트레이 아이콘만 표시
         'NSHighResolutionCapable': True,
-        'CFBundleShortVersionString': '1.3.6',
-        'CFBundleVersion': '1.3.6',
+        'CFBundleShortVersionString': '1.3.7',
+        'CFBundleVersion': '1.3.7',
     },
 )

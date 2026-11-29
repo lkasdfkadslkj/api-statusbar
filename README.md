@@ -20,7 +20,7 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
   - 구독 플랜도 함께 표시됩니다: Claude는 `~/.claude.json`의 계정 메타데이터, Gemini는 Antigravity `GetUserStatus`가 반환하는 구독 이름(예: `Google AI Pro`), Codex는 `ChatGPT 플랜: Plus` 형식으로 표시하며, 확인할 수 없으면 `확인 불가`로 표시합니다(이 경우에도 사용량 표시 자체는 유지됩니다).
 - **로컬 캐시 및 로컬 서버 연동 (API 호출 최소화):**
   - **Claude:** Claude 데스크톱 앱의 로컬 사용량 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`)를 우선 읽고, 10분 이상 갱신되지 않으면 OAuth usage 엔드포인트를 조회합니다(기본 15분 간격, 429 `Retry-After` 준수). Claude 앱이 실행 중이어도 자체 트레이를 최근 열지 않으면 캐시 갱신이 중단될 수 있습니다. 메뉴에 마지막 갱신 시각, 오래된 값 여부, 조회 실패를 표시하며 실패 시 마지막 성공값은 유지합니다.
-  - **Gemini:** Google Antigravity의 로컬 Language Server와 직접 통신하며, 지수 백오프(Exponential Backoff)와 로컬 캐싱을 적용해 통신 지연이나 일시 단절 시에도 깜빡임·프리징 없이 동작합니다. 메뉴와 툴팁에 마지막 갱신 시각, 오래된 값 여부(60분 경과), 조회 실패 사유 및 재시도 대기를 표시하고 캐시의 리셋 남은 시간을 매번 현재 시각 기준으로 재계산합니다(`--csrf_token`을 제공하지 않는 Antigravity 버전에서는 조회 실패 사유를 명시합니다).
+  - **Gemini:** 공식 Antigravity CLI(`agy`)의 문서화된 `statusLine` JSON(`quota`, `plan_tier`, `email`)을 임시 세션(`--settings`)으로 조회해 프롬프트 전송·모델 토큰 소모 없이 실시간 5시간/주간 사용률을 가져옵니다(기본 5분 간격 자동 갱신, 수동 새로고침 및 모델 전환 시 즉시 갱신). 로그인 계정(`email` 해시) 변경을 감지해 계정 전환 시 이전 계정의 플랜·캐시가 섞이지 않으며, `agy` 미설치 환경에서는 기존 로컬 `language_server` RPC(`--csrf_token` 제공 시)로 폴백합니다. 메뉴와 툴팁에 마지막 갱신 시각, 오래된 값 여부(60분 경과), 조회 실패 사유 및 재시도 대기를 표시합니다.
   - **Codex:** 공식 `codex app-server`의 `account/rateLimits/read`로 계정 사용률을 조회합니다. 60초 메모리 캐시를 두며, 실패 시 최대 5분 간격으로 재시도합니다. 제공되지 않는 한도는 `--`로 표시합니다.
 - **별도 로그인 화면 없음:**
   - Claude: 데스크톱 앱의 사용량 캐시를 읽으며, 직접 API 조회에는 Claude Code CLI의 자격증명(`~/.claude/.credentials.json` 또는 macOS 키체인)을 재사용합니다. 인증 갱신이 거부되면 `claude auth login`으로 다시 로그인한 뒤 위젯에서 새로고침하세요.
@@ -33,7 +33,7 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
 ## 사용 전 준비
 
 1. **Claude 사용 시:** Claude 데스크톱 앱(권장) 또는 Claude Code CLI(`claude`)에 먼저 로그인되어 있어야 합니다.
-2. **Gemini 사용 시:** Google Antigravity가 설치 및 로그인되어 실행 중이면 자동으로 감지됩니다.
+2. **Gemini 사용 시:** Google Antigravity에 로그인된 상태에서 공식 Antigravity CLI(`agy`)가 설치되어 있으면 자동으로 연동됩니다(`curl -fsSL https://antigravity.google/cli/install.sh | bash`, 필요 시 `AGY_BINARY`로 실행 파일 경로 지정 가능).
 3. **Codex 사용 시:** Codex 앱 또는 CLI를 설치하고 ChatGPT 계정으로 로그인하세요. 로그인이 인식되지 않으면 터미널에서 `codex login`을 실행하세요. API 키 전용 로그인은 구독 사용량 조회 대상이 아닙니다.
    - PATH, `/Applications`, `~/Applications`의 Codex/ChatGPT 앱 순으로 자동 탐색합니다.
    - 필요하면 `CODEX_BINARY`에 실행 파일 경로를 직접 지정할 수 있습니다.
@@ -57,7 +57,7 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
 `~/Library/Application Support/claude-usage-tray/config.json`에서 아래 설정을 변경할 수 있습니다:
 - `"service"`: 기본 서비스 (`"claude"`, `"gemini"`, `"codex"`)
 - `"theme"`: 메뉴바 아이콘 색상 (`"auto"`, `"light"`, `"dark"`)
-- `"desktop_cache_check"` / `"poll_seconds"`: Claude 로컬 캐시 확인 주기 / API 폴백 조회 주기(초)
+- `"desktop_cache_check"` / `"poll_seconds"` / `"gemini_poll_seconds"`: Claude 로컬 캐시 확인 주기 / Claude API 폴백 주기 / Gemini(`agy`) 자동 조회 주기(초)
 - `"crit_pct"`: 위험(빨간색) 임계값 (%)
 
 ## 파일 구성

@@ -24,6 +24,7 @@ def save_cache(s: Status) -> None:
         data = {
             "t": time.time(),
             "plan": s.plan,
+            "account": s.account,
             "session": {
                 "percent": s.session.percent,
                 "severity": s.session.severity,
@@ -85,6 +86,7 @@ def load_cache() -> tuple[Status, float] | None:
             ),
             ok=True,
             plan=data.get("plan"),
+            account=data.get("account"),
         )
         return s, age
     except Exception:
