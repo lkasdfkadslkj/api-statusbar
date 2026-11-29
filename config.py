@@ -1,4 +1,4 @@
-"""config.py - 트레이 앱 설정 로드/저장.
+"""config.py - 트레이 앱 설정 로드/저장 및 유효성 검증.
 
 설정 위치: Windows %APPDATA%/claude-usage-tray/config.json
          macOS   ~/Library/Application Support/claude-usage-tray/config.json
@@ -6,37 +6,91 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 
+MENUBAR_DISPLAY_MODES = ("both", "session", "weekly")
+SERVICES = ("claude", "gemini", "codex")
+THEMES = ("auto", "light", "dark")
+
+CACHE_CHECK_OPTIONS: tuple[tuple[int, str], ...] = (
+    (10, "10초"),
+    (20, "20초 (기본)"),
+    (30, "30초"),
+    (60, "1분"),
+)
+GEMINI_POLL_OPTIONS: tuple[tuple[int, str], ...] = (
+    (120, "2분"),
+    (300, "5분 (기본)"),
+    (600, "10분"),
+    (900, "15분"),
+)
+CLAUDE_POLL_OPTIONS: tuple[tuple[int, str], ...] = (
+    (600, "10분"),
+    (900, "15분 (권장·기본)"),
+    (1800, "30분"),
+    (3600, "1시간"),
+)
+
 DEFAULTS = {
-    "service": "claude",        # 사용 서비스/모델: claude | gemini | codex
-    # --- 데이터 소스 (taskbar.py) ---
-    # 1순위: Claude 데스크톱 앱의 로컬 usage 캐시(API 호출 0회).
-    # 실행 중에도 캐시 갱신이 멈출 수 있으므로 10분 뒤 /usage 조회로 폴백.
-    "desktop_cache_check": 20,  # 데스크톱 캐시 파일 확인 주기(초). 파일 읽기만 함, 공짜
-    "poll_seconds": 900,        # 폴백(엔드포인트) 조회 주기(초)=15분. 최소 600 권장
-    "gemini_poll_seconds": 300, # Gemini(agy CLI) 자동 조회 주기(초)=5분
-    "primary": "session",     # (트레이용) 아이콘에 표시할 값: session | weekly | max
-    "crit_pct": 95,           # 이 % 이상이면 severity 무관 빨강
-    "theme": "auto",          # 메뉴바 필 아이콘 색상: auto(시스템 따름) | light | dark
+    "service": "claude",          # 사용 서비스/모델: claude | gemini | codex
+    "menubar_display": "both",    # macOS 메뉴바 표시 항목: both(5h+주간) | session(5h만) | weekly(주간만)
+    "desktop_cache_check": 20,    # 로컬 캐시 파일 확인 주기(초). 파일 읽기만 함, 공짜
+    "poll_seconds": 900,          # Claude OAuth 폴백 조회 주기(초)=15분. 최소 600 보장
+    "gemini_poll_seconds": 300,   # Gemini(agy CLI) 자동 조회 주기(초)=5분
+    "primary": "session",         # (Windows 트레이 호환용) session | weekly | max
+    "crit_pct": 95,               # (Windows 호환용) 위험 임계 퍼센트
+    "theme": "auto",              # 메뉴바 필 아이콘 색상: auto(시스템 따름) | light | dark
     # 위젯(widget.py) 전용
-    "widget_x": 80,           # 위젯 창 위치 x
-    "widget_y": 80,           # 위젯 창 위치 y
-    "always_on_top": True,    # 항상 위
-    "opacity": 0.92,          # 창 불투명도 0~1
+    "widget_x": 80,
+    "widget_y": 80,
+    "always_on_top": True,
+    "opacity": 0.92,
     # 작업표시줄(taskbar.py) 전용
-    "monitor": "all",         # 표시할 작업표시줄: all(모든 모니터) | primary | secondary
-    "taskbar_x_offset": 0,    # +면 오른쪽, -면 왼쪽으로 이동
-    "taskbar_y_offset": 0,    # +면 아래, -면 위로 이동
+    "monitor": "all",
+    "taskbar_x_offset": 0,
+    "taskbar_y_offset": 0,
+}
+
+# macOS 설정 창에서 관리하는 키의 기본값 (모델·테마는 트레이 메뉴에서 별도 관리하므로 제외)
+GUI_DEFAULTS = {
+    "menubar_display": DEFAULTS["menubar_display"],
+    "desktop_cache_check": DEFAULTS["desktop_cache_check"],
+    "gemini_poll_seconds": DEFAULTS["gemini_poll_seconds"],
+    "poll_seconds": DEFAULTS["poll_seconds"],
 }
 
 
-def save(cfg: dict) -> None:
-    p = config_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+def _clamp_int(val, default: int, low: int, high: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return default
+    return max(low, min(high, int(round(val))))
+
+
+def normalize(raw: dict | None) -> dict:
+    """알 수 없는/타 플랫폼 키는 그대로 보존하면서 주요 설정값을 안전 범위로 정규화한다."""
+    cfg = dict(DEFAULTS)
+    if isinstance(raw, dict):
+        cfg.update(raw)
+    if cfg.get("service") not in SERVICES:
+        cfg["service"] = DEFAULTS["service"]
+    if cfg.get("theme") not in THEMES:
+        cfg["theme"] = DEFAULTS["theme"]
+    if cfg.get("menubar_display") not in MENUBAR_DISPLAY_MODES:
+        cfg["menubar_display"] = DEFAULTS["menubar_display"]
+    cfg["desktop_cache_check"] = _clamp_int(
+        cfg.get("desktop_cache_check"), DEFAULTS["desktop_cache_check"], 5, 3600
+    )
+    cfg["gemini_poll_seconds"] = _clamp_int(
+        cfg.get("gemini_poll_seconds"), DEFAULTS["gemini_poll_seconds"], 60, 7200
+    )
+    cfg["poll_seconds"] = _clamp_int(
+        cfg.get("poll_seconds"), DEFAULTS["poll_seconds"], 600, 14400
+    )
+    return cfg
 
 
 def config_dir() -> Path:
@@ -50,23 +104,46 @@ def config_path() -> Path:
     return config_dir() / "config.json"
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cfg-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save(cfg: dict) -> None:
+    normalized = normalize(cfg)
+    _atomic_write_text(
+        config_path(),
+        json.dumps(normalized, indent=2, ensure_ascii=False),
+    )
+
+
 def load() -> dict:
     p = config_path()
-    cfg = dict(DEFAULTS)
+    raw = {}
     if p.exists():
         try:
-            cfg.update(json.loads(p.read_text(encoding="utf-8")))
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
         except (json.JSONDecodeError, OSError):
             pass
-    return cfg
+    return normalize(raw)
 
 
 def ensure_file() -> Path:
     p = config_path()
     if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(DEFAULTS, indent=2, ensure_ascii=False),
-                     encoding="utf-8")
+        save(dict(DEFAULTS))
     return p
 
 
@@ -76,9 +153,7 @@ def cache_path() -> Path:
 
 def save_cache(data: dict) -> None:
     try:
-        p = cache_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(cache_path(), json.dumps(data, ensure_ascii=False))
     except OSError:
         pass
 

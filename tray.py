@@ -27,6 +27,7 @@ import codex_api
 import desktop_cache
 import gemini_api
 import gemini_cache
+import settings_window
 import usage_api as api
 
 SERVICES = ("claude", "gemini", "codex")
@@ -37,6 +38,7 @@ _fetch_context = threading.local()
 _state: dict = {"status": None}   # usage_api.Status | gemini_api.Status
 _lock = threading.Lock()
 _stop = threading.Event()
+_wake = threading.Event()
 
 # 서비스별 최신 상태 및 샘플 시각 독립 보관 (모델 전환 시 과거 캐시로 되돌아가는 현상 방지)
 _service_status: dict[str, any] = {service: None for service in SERVICES}
@@ -127,6 +129,12 @@ def _current_service() -> str:
     return svc if svc in SERVICES else "claude"
 
 
+def _display_mode() -> str:
+    """설정(config['menubar_display']): 'both' | 'session' | 'weekly'."""
+    dm = config.load().get("menubar_display", "both")
+    return dm if dm in ("both", "session", "weekly") else "both"
+
+
 # 서비스별 브랜드 아이콘 (Claude: sparkle_source.png, Gemini: gemini_source.png)
 SPARKLE_CLAUDE = "sparkle_source.png"
 SPARKLE_GEMINI = "gemini_source.png"
@@ -213,8 +221,14 @@ def _render_text(txt: str, rgba) -> Image.Image:
     return img
 
 
-def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str, service: str = "claude") -> Image.Image:
-    """스파클 글리프 + 5h/7d % 두 칸을 보여주는 아이콘.
+def render_pill(
+    session_pct: int | None,
+    weekly_pct: int | None,
+    mode: str,
+    service: str = "claude",
+    display_mode: str = "both",
+) -> Image.Image:
+    """스파클 글리프 + 선택된 항목(5h+7d / 5h만 / 7d만)을 보여주는 아이콘.
 
     mode 가 'auto'(기본)면 macOS 진짜 템플릿 이미지(NSImage.isTemplate)로
     그린다. 배터리·와이파이 같은 다른 메뉴바 아이콘과 똑같이 시스템이
@@ -231,14 +245,17 @@ def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str, serv
         dark = (mode == "dark") if mode != "auto" else _is_dark_menu_bar()
         fg = (DARK if dark else LIGHT)["fg"]
 
-    t1, t2 = _fmt_pct(session_pct), _fmt_pct(weekly_pct)
-    img1, img2 = _render_text(t1, fg), _render_text(t2, fg)
+    if display_mode == "session":
+        texts = (_fmt_pct(session_pct),)
+    elif display_mode == "weekly":
+        texts = (_fmt_pct(weekly_pct),)
+    else:
+        texts = (_fmt_pct(session_pct), _fmt_pct(weekly_pct))
+    glyphs = [_render_text(t, fg) for t in texts]
 
-    # 두 칸을 같은 폭(가장 넓은 값 기준)으로 맞추면 짧은 값("9%" 등)이 그
-    # 칸 안에서 가운데 정렬되며 오른쪽에 불필요한 여백이 남는다. 각자 실제
-    # 텍스트 폭만큼만 차지하게 해 우측 끝을 값에 딱 붙인다(대신 자릿수가
-    # 바뀌면 아이콘 폭도 그만큼 미세하게 바뀐다).
-    width = PAD_X * 2 + GLYPH_D + GAP + img1.width + COL_GAP + img2.width
+    # 각자 실제 텍스트 폭만큼만 차지하게 해 우측 끝을 값에 딱 붙인다.
+    text_width = sum(g.width for g in glyphs) + COL_GAP * (len(glyphs) - 1)
+    width = PAD_X * 2 + GLYPH_D + GAP + text_width
     img = Image.new("RGBA", (width, PILL_H), (0, 0, 0, 0))
 
     gcx, gcy = PAD_X + GLYPH_D / 2, PILL_H / 2
@@ -246,7 +263,7 @@ def render_pill(session_pct: int | None, weekly_pct: int | None, mode: str, serv
     _paste_sparkle(img, gcx, gcy, GLYPH_D, fg, glyph_asset)
 
     x = PAD_X + GLYPH_D + GAP
-    for glyph in (img1, img2):
+    for glyph in glyphs:
         img.alpha_composite(glyph, (round(x), round((PILL_H - glyph.height) / 2)))
         x += glyph.width + COL_GAP
     img.info["is_template"] = template
@@ -354,11 +371,15 @@ if sys.platform == "darwin":
             # 워커 스레드에서 setImage_ 하면 AppKit 이 메뉴바 아이템 폭을 다시 계산하지
             # 않을 때가 있어, 값이 길어지면 그림이 옆 아이콘을 덮는다. 항상 메인 스레드에서.
             button = self._status_item.button()
-            if Foundation.NSThread.isMainThread():
+            def _set_img():
                 button.setImage_(image)
+                button.setNeedsLayout_(True)
+                button.setNeedsDisplay_(True)
+
+            if Foundation.NSThread.isMainThread():
+                _set_img()
             else:
-                AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(
-                    lambda: button.setImage_(image))
+                AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(_set_img)
 else:
     WideIcon = pystray.Icon
 
@@ -504,10 +525,11 @@ def _apply_status(icon: pystray.Icon | None, s) -> None:
     if icon is None:
         return
     mode = _theme_mode()
+    disp = _display_mode()
     if icon_status and icon_status.ok:
-        icon.icon = render_pill(icon_status.session.percent, icon_status.weekly.percent, mode, service)
+        icon.icon = render_pill(icon_status.session.percent, icon_status.weekly.percent, mode, service, disp)
     else:
-        icon.icon = render_pill(None, None, mode, service)
+        icon.icon = render_pill(None, None, mode, service, disp)
     icon.title = _tooltip()
     icon.update_menu()
     logging.info("%s | %s", SERVICE_NAMES[service], icon.title.replace("\n", " | "))
@@ -669,6 +691,23 @@ def _open_config(icon, item):
         subprocess.Popen(["notepad.exe", str(p)])
 
 
+def _on_settings_saved(icon: pystray.Icon | None):
+    with _lock:
+        status = _state["status"]
+    _apply_status(icon, status)
+    _wake.set()
+
+
+def _open_settings(icon, item):
+    if sys.platform == "darwin":
+        settings_window.show_settings(
+            on_saved=lambda: _on_settings_saved(icon),
+            on_open_json=lambda: _open_config(icon, None),
+        )
+        return
+    _open_config(icon, item)
+
+
 MANUAL_FRESH_AFTER = 120  # 수동 새로고침에서 "캐시가 신선하다"고 볼 기준(초)
 
 
@@ -763,6 +802,7 @@ def _theme_checked(name: str):
 
 def _quit(icon, item):
     _stop.set()
+    _wake.set()
     icon.stop()
 
 
@@ -777,7 +817,8 @@ def _worker(icon: pystray.Icon):
         # 데스크톱 캐시 확인은 잦아도 공짜(파일 읽기)다. API 폴백 주기 제한은
         # _fetch_status() 안에서 poll_seconds 로 이미 따로 걸려 있다.
         check = config.load().get("desktop_cache_check", 20)
-        _stop.wait(check)
+        _wake.wait(check)
+        _wake.clear()
         if _stop.is_set():
             return
         refresh(icon)
@@ -829,12 +870,12 @@ def main():
         pystray.MenuItem("모델 선택", model_menu),
         pystray.MenuItem("테마", theme_menu),
         pystray.MenuItem("지금 새로고침", _do_refresh),
-        pystray.MenuItem("설정 파일 열기", _open_config),
+        pystray.MenuItem("설정…", _open_settings),
         pystray.MenuItem("종료", _quit),
     )
     icon = WideIcon(
         "api_statusbar",
-        icon=render_pill(None, None, _theme_mode(), _current_service()),
+        icon=render_pill(None, None, _theme_mode(), _current_service(), _display_mode()),
         title=f"{SERVICE_NAMES[_current_service()]} 사용량 (로딩중…)",
         menu=menu,
         on_double_click=_toggle_service,

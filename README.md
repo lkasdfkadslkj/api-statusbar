@@ -49,16 +49,17 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
    - **모델 선택**: `Claude` / `Gemini` / `Codex` 중 직접 선택 (또는 아이콘 더블클릭으로 순환 전환)
    - **테마**: 자동(시스템 설정 따름) / 라이트 / 다크
    - **지금 새로고침**: 실시간 최신 사용량 강제 갱신
-   - **설정 파일 열기**: `~/Library/Application Support/claude-usage-tray/config.json` 편집
+   - **설정…**: 네이티브 설정 창 열기 (메뉴바 표시 항목 선택 `5시간+주간`/`5시간만`/`주간만`, 로그인 시 자동 실행, 갱신 주기 설정, 기본값 복원, 원본 JSON 파일 열기 지원)
    - **종료**: 위젯 종료
 
-## 설정 (`config.json`)
+## 설정 (`설정…` 창 및 `config.json`)
 
-`~/Library/Application Support/claude-usage-tray/config.json`에서 아래 설정을 변경할 수 있습니다:
-- `"service"`: 기본 서비스 (`"claude"`, `"gemini"`, `"codex"`)
-- `"theme"`: 메뉴바 아이콘 색상 (`"auto"`, `"light"`, `"dark"`)
-- `"desktop_cache_check"` / `"poll_seconds"` / `"gemini_poll_seconds"`: Claude 로컬 캐시 확인 주기 / Claude API 폴백 주기 / Gemini(`agy`) 자동 조회 주기(초)
-- `"crit_pct"`: 위험(빨간색) 임계값 (%)
+트레이 메뉴의 **`설정…`** 창 또는 `~/Library/Application Support/claude-usage-tray/config.json`에서 아래 설정을 변경할 수 있습니다:
+- `"service"`: 기본 서비스 (`"claude"`, `"gemini"`, `"codex"`) — 메뉴의 `모델 선택` 및 더블클릭으로 전환
+- `"theme"`: 메뉴바 아이콘 색상 (`"auto"`, `"light"`, `"dark"`) — 메뉴의 `테마`에서 전환
+- `"menubar_display"`: 메뉴바 수치 표시 형태 (`"both"` 5시간+주간 함께, `"session"` 5시간만, `"weekly"` 주간만)
+- `"desktop_cache_check"` / `"poll_seconds"` / `"gemini_poll_seconds"`: 로컬 캐시 확인 주기 / Claude API 폴백 주기 / Gemini(`agy`) 자동 조회 주기(초)
+- **로그인 시 자동 실행**: 설정 창에서 활성화 시 `~/Library/LaunchAgents/com.hanjaekyeong.claudeusage.plist`를 등록합니다.
 
 ## 파일 구성
 
