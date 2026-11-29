@@ -1,6 +1,12 @@
+import json
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
+import claude_statusline
+import desktop_cache
 import tray
 import usage_api as api
 
@@ -92,6 +98,81 @@ class ClaudeRefreshTests(unittest.TestCase):
         self.assertEqual(tray._state["status"].session.percent, 20)
         tray._fetch_claude()
         self.assertEqual(self.fetch.call_count, 2)
+
+
+class ClaudeStatuslineCacheTests(unittest.TestCase):
+    def test_statusline_writer_saves_rate_limits_and_skips_empty_startup(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "claude_code_usage.json"
+            future_5h = int((datetime.now(timezone.utc) + timedelta(hours=3, minutes=20)).timestamp())
+            future_7d = int((datetime.now(timezone.utc) + timedelta(days=5)).timestamp())
+            with patch.object(claude_statusline, "_tray_cache_path", return_value=cache_file):
+                # 초기 빈 세션은 파일을 덮어쓰지 않아야 함
+                claude_statusline.write_tray_cache({"model": {"display_name": "Opus"}})
+                self.assertFalse(cache_file.exists())
+
+                claude_statusline.write_tray_cache({
+                    "model": {"display_name": "Opus"},
+                    "rate_limits": {
+                        "five_hour": {"used_percentage": 24.4, "resets_at": future_5h},
+                        "seven_day": {"used_percentage": 41.2, "resets_at": future_7d},
+                    },
+                })
+                self.assertTrue(cache_file.exists())
+                # 이후 다른 터미널에서 빈 세션이 켜져도 기존 값 유지
+                claude_statusline.write_tray_cache({"rate_limits": {}})
+
+            with patch.object(desktop_cache, "STATUSLINE_CACHE_PATH", cache_file), \
+                 patch.object(desktop_cache, "RUNCAT_CACHE_PATH", Path(td) / "missing-runcat.json"), \
+                 patch.object(desktop_cache, "CACHE_PATH", Path(td) / "missing-desktop.json"), \
+                 patch.object(desktop_cache.claude_plan, "read_plan", return_value="Max"):
+                loaded = desktop_cache.read_latest()
+        self.assertIsNotNone(loaded)
+        st, age = loaded
+        self.assertLess(age, 10)
+        self.assertEqual((st.session.percent, st.weekly.percent, st.plan), (24, 41, "Max"))
+        self.assertIsNotNone(st.session.resets_at)
+        self.assertIsNotNone(st.weekly.resets_at)
+
+        with patch.object(tray, "_current_service", return_value="claude"), \
+             patch.dict(tray._state, {"status": st}):
+            self.assertIn("시간", tray._mi_session(None))
+            self.assertIn("일", tray._mi_weekly(None))
+            self.assertIn("리셋:", tray._tooltip())
+
+    def test_picks_newest_among_statusline_runcat_and_desktop(self):
+        with tempfile.TemporaryDirectory() as td:
+            sl_path = Path(td) / "claude_code_usage.json"
+            rc_path = Path(td) / "runcat-usage.json"
+            dt_path = Path(td) / "plan-usage-history.json"
+
+            dt_path.write_text(json.dumps({
+                "version": 2,
+                "samples": [{"t": 1000 * 1000, "org": "org1", "u": {"fh": 10, "sd": 5}}],
+            }), encoding="utf-8")
+            rc_path.write_text(json.dumps({
+                "lastUpdatedDate": "2026-11-29T10:00:00Z",
+                "metrics": [
+                    {"title": "5h", "normalizedValue": 0.33},
+                    {"title": "7d", "normalizedValue": 0.12},
+                ],
+            }), encoding="utf-8")
+            sl_path.write_text(json.dumps({
+                "t": datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc).timestamp(),
+                "five_hour": {"used_percentage": 55, "resets_at": None},
+                "seven_day": {"used_percentage": 18, "resets_at": None},
+            }), encoding="utf-8")
+
+            with patch.object(desktop_cache, "STATUSLINE_CACHE_PATH", sl_path), \
+                 patch.object(desktop_cache, "RUNCAT_CACHE_PATH", rc_path), \
+                 patch.object(desktop_cache, "CACHE_PATH", dt_path), \
+                 patch.object(desktop_cache.claude_plan, "read_plan", return_value="Pro"):
+                st, _ = desktop_cache.read_latest()
+                self.assertEqual((st.session.percent, st.weekly.percent), (55, 18))
+
+                sl_path.unlink()
+                st2, _ = desktop_cache.read_latest()
+                self.assertEqual((st2.session.percent, st2.weekly.percent), (33, 12))
 
 
 if __name__ == "__main__":

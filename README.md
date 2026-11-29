@@ -19,7 +19,7 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
   - Claude 주간 사용량은 **전체 모델 합산 항목**을 표시합니다. 같은 응답에 포함된 모델별 주간 한도로 덮어쓰지 않으며, 전체 항목이 없으면 `seven_day` 값을 사용합니다.
   - 구독 플랜도 함께 표시됩니다: Claude는 `~/.claude.json`의 계정 메타데이터, Gemini는 Antigravity `GetUserStatus`가 반환하는 구독 이름(예: `Google AI Pro`), Codex는 `ChatGPT 플랜: Plus` 형식으로 표시하며, 확인할 수 없으면 `확인 불가`로 표시합니다(이 경우에도 사용량 표시 자체는 유지됩니다).
 - **로컬 캐시 및 로컬 서버 연동 (API 호출 최소화):**
-  - **Claude:** Claude 데스크톱 앱의 로컬 사용량 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`)를 우선 읽고, 10분 이상 갱신되지 않으면 OAuth usage 엔드포인트를 조회합니다(기본 15분 간격, 429 `Retry-After` 준수). Claude 앱이 실행 중이어도 자체 트레이를 최근 열지 않으면 캐시 갱신이 중단될 수 있습니다. 메뉴에 마지막 갱신 시각, 오래된 값 여부, 조회 실패를 표시하며 실패 시 마지막 성공값은 유지합니다.
+  - **Claude:** Claude Code CLI의 실시간 `statusLine` 캐시(`claude_code_usage.json` / `~/.claude/runcat-usage.json`)와 Claude 데스크톱 앱의 로컬 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`) 중 가장 최신 샘플을 우선 읽고(API 호출 0회), 10분 이상 갱신되지 않으면 OAuth usage 엔드포인트를 조회합니다(기본 15분 간격, 429 `Retry-After` 준수). Claude Code 사용 시 `~/.claude/settings.json`의 `statusLine`에 `claude_statusline.py`를 연결하면 매 응답마다 5시간/주간 사용률과 리셋 시간이 실시간 기록됩니다. 메뉴에 마지막 갱신 시각, 오래된 값 여부, 조회 실패를 표시하며 실패 시 마지막 성공값은 유지합니다.
   - **Gemini:** 공식 Antigravity CLI(`agy`)의 문서화된 `statusLine` JSON(`quota`, `plan_tier`, `email`)을 임시 세션(`--settings`)으로 조회해 프롬프트 전송·모델 토큰 소모 없이 실시간 5시간/주간 사용률을 가져옵니다(기본 5분 간격 자동 갱신, 수동 새로고침 및 모델 전환 시 즉시 갱신). 로그인 계정(`email` 해시) 변경을 감지해 계정 전환 시 이전 계정의 플랜·캐시가 섞이지 않으며, `agy` 미설치 환경에서는 기존 로컬 `language_server` RPC(`--csrf_token` 제공 시)로 폴백합니다. 메뉴와 툴팁에 마지막 갱신 시각, 오래된 값 여부(60분 경과), 조회 실패 사유 및 재시도 대기를 표시합니다.
   - **Codex:** 공식 `codex app-server`의 `account/rateLimits/read`로 계정 사용률을 조회합니다. 60초 메모리 캐시를 두며, 실패 시 최대 5분 간격으로 재시도합니다. 제공되지 않는 한도는 `--`로 표시합니다.
 - **별도 로그인 화면 없음:**

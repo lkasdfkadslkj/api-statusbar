@@ -526,8 +526,9 @@ def refresh(icon: pystray.Icon | None = None):
 
 
 def _limit_reset_str(limit) -> str | None:
-    if isinstance(limit, gemini_api.Limit) and limit.resets_at is not None:
-        return gemini_api.format_reset_delta(limit.resets_at)
+    resets_at = getattr(limit, "resets_at", None)
+    if isinstance(limit, (gemini_api.Limit, api.Limit)) and resets_at is not None:
+        return gemini_api.format_reset_delta(resets_at)
     return getattr(limit, "reset_str", None)
 
 
@@ -582,10 +583,14 @@ def _tooltip() -> str:
             f"주간:   {_fmt_pct(s.weekly.percent)}{rw}"
         )
 
+    rs = _limit_reset_str(s.session)
+    rw = _limit_reset_str(s.weekly)
+    r5 = f" (리셋: {rs})" if rs else ""
+    r7 = f" (리셋: {rw})" if rw else ""
     return (
         "Claude 사용량\n"
-        f"5시간:  {s.session.percent}%\n"
-        f"주간:   {s.weekly.percent}%\n"
+        f"5시간:  {_fmt_pct(s.session.percent)}{r5}\n"
+        f"주간:   {_fmt_pct(s.weekly.percent)}{r7}\n"
         f"Claude 플랜: {s.plan or '확인 불가'}\n"
         f"{_mi_update(None)}"
     )
@@ -623,27 +628,21 @@ def _mi_update(_):
 def _mi_session(_):
     with _lock:
         s = _state["status"]
-    service = _current_service()
     if not s or not s.ok:
         return "5시간: -"
-    if service in ("gemini", "codex"):
-        rs = _limit_reset_str(s.session)
-        r = f" ({rs})" if rs else ""
-        return f"5시간 제한: {_fmt_pct(s.session.percent)}{r}"
-    return f"5시간 제한: {s.session.percent}%"
+    rs = _limit_reset_str(s.session)
+    r = f" ({rs})" if rs else ""
+    return f"5시간 제한: {_fmt_pct(s.session.percent)}{r}"
 
 
 def _mi_weekly(_):
     with _lock:
         s = _state["status"]
-    service = _current_service()
     if not s or not s.ok:
         return "주간: -"
-    if service in ("gemini", "codex"):
-        rw = _limit_reset_str(s.weekly)
-        r = f" ({rw})" if rw else ""
-        return f"주간·전체: {_fmt_pct(s.weekly.percent)}{r}"
-    return f"주간·전체: {s.weekly.percent}%"
+    rw = _limit_reset_str(s.weekly)
+    r = f" ({rw})" if rw else ""
+    return f"주간·전체: {_fmt_pct(s.weekly.percent)}{r}"
 
 
 def _mi_plan(_):
