@@ -38,6 +38,7 @@ class Status:
 
 # language_server 연결 캐시 (csrf_token, port)
 _ls_cache: dict[str, any] = {"csrf": None, "port": None, "checked_at": 0.0}
+_last_discover_error: str | None = None
 
 
 def _iso(s: str | None) -> datetime | None:
@@ -57,6 +58,8 @@ def format_reset_delta(dt: datetime | None) -> str | None:
     now = datetime.now(timezone.utc)
     diff = dt - now
     total_seconds = int(diff.total_seconds())
+    if total_seconds <= -60:
+        return "리셋 경과"
     if total_seconds <= 0:
         return "곧 리셋"
     
@@ -90,23 +93,34 @@ def _none_limit() -> Limit:
 
 def _discover_language_server() -> tuple[str | None, int | None]:
     """실행 중인 language_server 프로세스에서 CSRF 토큰과 수신 포트를 자동 탐지."""
+    global _last_discover_error
+    _last_discover_error = None
     try:
         out = subprocess.check_output(["ps", "-A", "-o", "pid,command"], timeout=3).decode("utf-8")
     except Exception:
+        _last_discover_error = "Antigravity Language Server를 찾을 수 없습니다."
         return None, None
 
     pid = None
     csrf = None
+    saw_ls = False
     for line in out.splitlines():
-        if "language_server" in line and "--csrf_token" in line and "python" not in line:
-            m_pid = re.match(r"\s*(\d+)", line)
-            m_csrf = re.search(r"--csrf_token\s+([a-zA-Z0-9\-]+)", line)
-            if m_pid and m_csrf:
-                pid = m_pid.group(1)
-                csrf = m_csrf.group(1)
-                break
+        if "language_server" in line and "python" not in line:
+            saw_ls = True
+            if "--csrf_token" in line:
+                m_pid = re.match(r"\s*(\d+)", line)
+                m_csrf = re.search(r"--csrf_token\s+([a-zA-Z0-9\-]+)", line)
+                if m_pid and m_csrf:
+                    pid = m_pid.group(1)
+                    csrf = m_csrf.group(1)
+                    break
 
     if not pid or not csrf:
+        _last_discover_error = (
+            "Antigravity 로컬 서버 미지원(--csrf_token 없음)"
+            if saw_ls
+            else "Antigravity Language Server를 찾을 수 없습니다."
+        )
         return None, None
 
     try:
@@ -144,6 +158,7 @@ def _discover_language_server() -> tuple[str | None, int | None]:
         except Exception:
             continue
 
+    _last_discover_error = "Antigravity 로컬 서버 응답 없음"
     return csrf, None
 
 
@@ -159,7 +174,7 @@ def fetch_quota_summary() -> dict:
             _ls_cache["port"] = port
 
     if not csrf or not port:
-        raise RuntimeError("Antigravity Language Server를 찾을 수 없습니다.")
+        raise RuntimeError(_last_discover_error or "Antigravity Language Server를 찾을 수 없습니다.")
 
     url = f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
     req = urllib.request.Request(

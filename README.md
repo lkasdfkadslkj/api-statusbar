@@ -20,7 +20,7 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
   - 구독 플랜도 함께 표시됩니다: Claude는 `~/.claude.json`의 계정 메타데이터, Gemini는 Antigravity `GetUserStatus`가 반환하는 구독 이름(예: `Google AI Pro`), Codex는 `ChatGPT 플랜: Plus` 형식으로 표시하며, 확인할 수 없으면 `확인 불가`로 표시합니다(이 경우에도 사용량 표시 자체는 유지됩니다).
 - **로컬 캐시 및 로컬 서버 연동 (API 호출 최소화):**
   - **Claude:** Claude 데스크톱 앱의 로컬 사용량 캐시(`~/Library/Application Support/Claude/plan-usage-history.json`)를 우선 읽고, 10분 이상 갱신되지 않으면 OAuth usage 엔드포인트를 조회합니다(기본 15분 간격, 429 `Retry-After` 준수). Claude 앱이 실행 중이어도 자체 트레이를 최근 열지 않으면 캐시 갱신이 중단될 수 있습니다. 메뉴에 마지막 갱신 시각, 오래된 값 여부, 조회 실패를 표시하며 실패 시 마지막 성공값은 유지합니다.
-  - **Gemini:** Google Antigravity의 로컬 Language Server와 직접 통신하며, 지수 백오프(Exponential Backoff)와 로컬 캐싱을 적용해 통신 지연이나 일시 단절 시에도 깜빡임·프리징 없이 동작합니다.
+  - **Gemini:** Google Antigravity의 로컬 Language Server와 직접 통신하며, 지수 백오프(Exponential Backoff)와 로컬 캐싱을 적용해 통신 지연이나 일시 단절 시에도 깜빡임·프리징 없이 동작합니다. 메뉴와 툴팁에 마지막 갱신 시각, 오래된 값 여부(60분 경과), 조회 실패 사유 및 재시도 대기를 표시하고 캐시의 리셋 남은 시간을 매번 현재 시각 기준으로 재계산합니다(`--csrf_token`을 제공하지 않는 Antigravity 버전에서는 조회 실패 사유를 명시합니다).
   - **Codex:** 공식 `codex app-server`의 `account/rateLimits/read`로 계정 사용률을 조회합니다. 60초 메모리 캐시를 두며, 실패 시 최대 5분 간격으로 재시도합니다. 제공되지 않는 한도는 `--`로 표시합니다.
 - **별도 로그인 화면 없음:**
   - Claude: 데스크톱 앱의 사용량 캐시를 읽으며, 직접 API 조회에는 Claude Code CLI의 자격증명(`~/.claude/.credentials.json` 또는 macOS 키체인)을 재사용합니다. 인증 갱신이 거부되면 `claude auth login`으로 다시 로그인한 뒤 위젯에서 새로고침하세요.

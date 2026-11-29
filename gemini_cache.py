@@ -42,31 +42,46 @@ def save_cache(s: Status) -> None:
         pass
 
 
+def is_stale(age: float) -> bool:
+    return age >= STALE_AFTER
+
+
 def load_cache() -> tuple[Status, float] | None:
     p = cache_path()
     if not p.exists():
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        t = data.get("t", 0.0)
-        age = time.time() - t
+        raw_t = data.get("t", 0.0)
+        t = float(raw_t) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) else 0.0
+        age = max(0.0, time.time() - t)
         sess = data.get("session") or {}
         week = data.get("weekly") or {}
-        
+        sess_reset = api._iso(sess.get("resets_at"))
+        week_reset = api._iso(week.get("resets_at"))
+
         s = Status(
             session=Limit(
                 percent=sess.get("percent"),
                 severity=sess.get("severity", "normal"),
-                resets_at=api._iso(sess.get("resets_at")),
+                resets_at=sess_reset,
                 is_active=True,
-                reset_str=sess.get("reset_str") or api.format_reset_delta(api._iso(sess.get("resets_at"))),
+                reset_str=(
+                    api.format_reset_delta(sess_reset)
+                    if sess_reset is not None
+                    else sess.get("reset_str")
+                ),
             ),
             weekly=Limit(
                 percent=week.get("percent"),
                 severity=week.get("severity", "normal"),
-                resets_at=api._iso(week.get("resets_at")),
+                resets_at=week_reset,
                 is_active=True,
-                reset_str=week.get("reset_str") or api.format_reset_delta(api._iso(week.get("resets_at"))),
+                reset_str=(
+                    api.format_reset_delta(week_reset)
+                    if week_reset is not None
+                    else week.get("reset_str")
+                ),
             ),
             ok=True,
             plan=data.get("plan"),

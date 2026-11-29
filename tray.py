@@ -52,7 +52,10 @@ _claude_error_ts = 0.0
 # Gemini 연결 실패 시 점진적 백오프 (불필요한 ps -A/lsof 반복 방지)
 _gemini_retry_until = 0.0
 _gemini_backoff = 10.0
+_gemini_error: str | None = None
+_gemini_error_ts = 0.0
 _last_sample_ts = 0.0
+_STATUS_TYPES = {"claude": api.Status, "gemini": gemini_api.Status, "codex": codex_api.Status}
 
 # ---- 메뉴바 필(pill) 아이콘 렌더링 ----
 # 레티나에서 흐릿하지 않도록 실제 포인트 크기의 배수로 그린 뒤 NSImage 에
@@ -380,39 +383,52 @@ def _fetch_status():
     if service == "codex":
         return _accept(codex_api.get_status(), time.time(), "codex")
     if service == "gemini":
-        global _gemini_retry_until, _gemini_backoff
-        now = time.time()
-        # 연결 실패 백오프 중이면 프로세스 탐색/HTTP 호출을 스킵하고 캐시로 즉시 폴백
-        if now < _gemini_retry_until:
-            cached = gemini_cache.load_cache()
-            if cached is not None:
-                return _accept(cached[0], now - cached[1])
-            with _lock:
-                prev = _service_status.get("gemini")
-            if prev is not None and prev.ok:
-                return None
-
-        s = gemini_api.get_status()
-        if s.ok:
-            _gemini_retry_until = 0.0
-            _gemini_backoff = 10.0  # 성공 시 백오프 초기화
-            gemini_cache.save_cache(s)
-            return _accept(s, now)
-
-        # 실패 시 점진적 백오프 (10s -> 20s -> 40s -> 80s -> 120s)
-        _gemini_retry_until = now + _gemini_backoff
-        _gemini_backoff = min(_gemini_backoff * 2, 120.0)
-
-        cached = gemini_cache.load_cache()
-        if cached is not None:
-            return _accept(cached[0], now - cached[1])
-        with _lock:
-            prev = _service_status.get("gemini")
-        if prev is not None and prev.ok:
-            return None
-        return _accept(s, now)
+        return _fetch_gemini()
 
     return _fetch_claude()
+
+
+def _fetch_gemini(force=False):
+    """수동/자동 Gemini 조회가 캐시, 오류, 백오프를 함께 관리한다."""
+    global _gemini_retry_until, _gemini_backoff, _gemini_error, _gemini_error_ts
+    now = time.time()
+    cached = gemini_cache.load_cache()
+    cached_ts = now - cached[1] if cached is not None else None
+    with _lock:
+        previous = _service_status.get("gemini")
+    if cached is not None and (previous is None or cached_ts > _service_sample_ts.get("gemini", 0.0)):
+        accepted = _accept(cached[0], cached_ts, "gemini")
+        if accepted is not None and cached_ts > _gemini_error_ts:
+            _gemini_error = None
+        with _lock:
+            previous = _service_status.get("gemini")
+
+    if not force and now < _gemini_retry_until:
+        if previous is not None:
+            return previous
+        if _gemini_error:
+            return gemini_api.Status(
+                gemini_api._none_limit(), gemini_api._none_limit(),
+                ok=False, error=_gemini_error,
+            )
+        return None
+
+    s = gemini_api.get_status()
+    if s.ok:
+        _gemini_error = None
+        _gemini_retry_until = 0.0
+        _gemini_backoff = 10.0  # 성공 시 백오프 초기화
+        gemini_cache.save_cache(s)
+        return _accept(s, now, "gemini")
+
+    _gemini_error = s.error or "사용량 조회 실패"
+    _gemini_error_ts = time.time()
+    # 실패 시 점진적 백오프 (10s -> 20s -> 40s -> 80s -> 120s)
+    _gemini_retry_until = _gemini_error_ts + _gemini_backoff
+    _gemini_backoff = min(_gemini_backoff * 2, 120.0)
+    # 마지막 성공값은 유지하되 오류와 데이터 시각을 별도로 표시한다.
+    # 실패 시각으로 샘플 시각을 덮어쓰지 않아야 뒤늦게 도착한 캐시가 거부되지 않는다.
+    return previous if previous is not None else s
 
 
 def _fetch_claude(force=False):
@@ -454,7 +470,8 @@ def _apply_status(icon: pystray.Icon | None, s) -> None:
     service = _current_service()
     if getattr(_fetch_context, "service", service) != service:
         return
-    if s is not None and (isinstance(s, codex_api.Status) != (service == "codex")):
+    expected_type = _STATUS_TYPES.get(service)
+    if s is not None and expected_type is not None and not isinstance(s, expected_type):
         return
     with _lock:
         prev_s = _service_status.get(service)
@@ -492,6 +509,29 @@ def refresh(icon: pystray.Icon | None = None):
             del _fetch_context.service
 
 
+def _limit_reset_str(limit) -> str | None:
+    if isinstance(limit, gemini_api.Limit) and limit.resets_at is not None:
+        return gemini_api.format_reset_delta(limit.resets_at)
+    return getattr(limit, "reset_str", None)
+
+
+def _format_age(age: float) -> str:
+    minutes = int(max(0, age) // 60)
+    if minutes < 60:
+        return f"{minutes}분 전"
+    hours, rem_minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}시간 {rem_minutes}분 전" if rem_minutes else f"{hours}시간 전"
+    days, rem_hours = divmod(hours, 24)
+    return f"{days}일 {rem_hours}시간 전" if rem_hours else f"{days}일 전"
+
+
+def _format_retry_wait(remaining: float) -> str:
+    if remaining >= 60:
+        return f"{math.ceil(remaining / 60)}분 후 재시도"
+    return f"{math.ceil(remaining)}초 후 재시도"
+
+
 def _tooltip() -> str:
     with _lock:
         s = _state["status"]
@@ -500,9 +540,24 @@ def _tooltip() -> str:
     if s is None:
         return f"{name} 사용량 (로딩중…)"
     if not s.ok:
+        if service in ("claude", "gemini"):
+            return f"{name} 사용량\n오류: {s.error}\n{_mi_update(None)}"
         return f"{name} 사용량\n오류: {s.error}"
 
-    if service in ("gemini", "codex"):
+    if service == "gemini":
+        rs = _limit_reset_str(s.session)
+        rw = _limit_reset_str(s.weekly)
+        r5 = f" (리셋: {rs})" if rs else ""
+        r7 = f" (리셋: {rw})" if rw else ""
+        return (
+            f"{name} 사용량\n"
+            f"5시간:  {_fmt_pct(s.session.percent)}{r5}\n"
+            f"주간:   {_fmt_pct(s.weekly.percent)}{r7}\n"
+            f"Gemini 플랜: {s.plan or '확인 불가'}\n"
+            f"{_mi_update(None)}"
+        )
+
+    if service == "codex":
         r5 = f" (리셋: {s.session.reset_str})" if getattr(s.session, "reset_str", None) else ""
         rw = f" (리셋: {s.weekly.reset_str})" if getattr(s.weekly, "reset_str", None) else ""
         return (
@@ -522,19 +577,30 @@ def _tooltip() -> str:
 
 # ---- 메뉴 (동적 텍스트) ----
 def _mi_update(_):
-    ts = _service_sample_ts.get("claude", 0.0)
+    service = _current_service()
+    if service == "gemini":
+        ts = _service_sample_ts.get("gemini", 0.0)
+        stale_after = gemini_cache.STALE_AFTER
+        error = _gemini_error
+        retry_until = _gemini_retry_until
+    else:
+        ts = _service_sample_ts.get("claude", 0.0)
+        stale_after = desktop_cache.STALE_AFTER
+        error = _claude_error
+        retry_until = _retry_until
+    now = time.time()
     if ts:
-        age = max(0, time.time() - ts)
+        age = max(0, now - ts)
         stamp = datetime.fromtimestamp(ts).astimezone().strftime("%m/%d %H:%M")
-        text = f"마지막 갱신: {stamp} · {int(age // 60)}분 전"
-        if age >= desktop_cache.STALE_AFTER:
+        text = f"마지막 갱신: {stamp} · {_format_age(age)}"
+        if age >= stale_after:
             text += " · 오래된 값"
     else:
         text = "사용량 갱신 대기 중"
-    if _claude_error:
-        text += f" · 조회 실패: {_claude_error}"
-    if time.time() < _retry_until:
-        text += f" · {math.ceil((_retry_until - time.time()) / 60)}분 후 재시도"
+    if error:
+        text += f" · 조회 실패: {error}"
+    if now < retry_until:
+        text += f" · {_format_retry_wait(retry_until - now)}"
     return text
 
 
@@ -545,7 +611,8 @@ def _mi_session(_):
     if not s or not s.ok:
         return "5시간: -"
     if service in ("gemini", "codex"):
-        r = f" ({s.session.reset_str})" if getattr(s.session, "reset_str", None) else ""
+        rs = _limit_reset_str(s.session)
+        r = f" ({rs})" if rs else ""
         return f"5시간 제한: {_fmt_pct(s.session.percent)}{r}"
     return f"5시간 제한: {s.session.percent}%"
 
@@ -557,7 +624,8 @@ def _mi_weekly(_):
     if not s or not s.ok:
         return "주간: -"
     if service in ("gemini", "codex"):
-        r = f" ({s.weekly.reset_str})" if getattr(s.weekly, "reset_str", None) else ""
+        rw = _limit_reset_str(s.weekly)
+        r = f" ({rw})" if rw else ""
         return f"주간·전체: {_fmt_pct(s.weekly.percent)}{r}"
     return f"주간·전체: {s.weekly.percent}%"
 
@@ -599,29 +667,7 @@ def _refresh_now_impl(icon):
             _apply_status(icon, s)
         return
     if service == "gemini":
-        global _gemini_retry_until, _gemini_backoff
-        now = time.time()
-        # 수동 새로고침 시 즉시 재시도 허용
-        _gemini_retry_until = 0.0
-        s = gemini_api.get_status()
-        if s.ok:
-            _gemini_backoff = 10.0
-            gemini_cache.save_cache(s)
-            _service_sample_ts["gemini"] = now
-            with _lock:
-                _service_status["gemini"] = s
-            _apply_status(icon, s)
-        else:
-            _gemini_retry_until = now + _gemini_backoff
-            _gemini_backoff = min(_gemini_backoff * 2, 120.0)
-            cached = gemini_cache.load_cache()
-            if cached is not None:
-                _apply_status(icon, cached[0])
-            else:
-                with _lock:
-                    prev = _service_status.get("gemini")
-                if prev is None or not prev.ok:
-                    _apply_status(icon, s)
+        _apply_status(icon, _fetch_gemini(force=True))
         return
 
     _apply_status(icon, _fetch_claude(force=True))
@@ -763,7 +809,7 @@ def main():
         pystray.MenuItem(_mi_weekly, None, enabled=True),
         pystray.MenuItem(_mi_plan, None, enabled=True),
         pystray.MenuItem(_mi_update, None, enabled=True,
-                         visible=lambda item: _current_service() == "claude"),
+                         visible=lambda item: _current_service() in ("claude", "gemini")),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("모델 선택", model_menu),
         pystray.MenuItem("테마", theme_menu),
