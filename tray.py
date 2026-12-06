@@ -10,6 +10,8 @@ macOS는 pystray가 pyobjc(AppKit)를 통해 NSStatusItem을 그린다.
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import math
 import logging
 import os
@@ -102,6 +104,19 @@ def _load_font(size: int):
     return ImageFont.load_default()
 
 
+def _objc_pool():
+    """백그라운드 스레드에서 AppKit/Core Graphics 를 쓰는 작업을 감싸는 autorelease pool.
+
+    파이썬 threading 스레드에는 런루프가 없어 autorelease 된 Cocoa 객체가
+    스레드가 끝날 때까지 해제되지 않는다. 앱 내내 도는 _worker 스레드에서는
+    20초마다 그리는 아이콘 비트맵(CG Image)과 메뉴 객체가 그대로 쌓여
+    하루 수백 MB씩 메모리가 늘었다. 한 번 갱신할 때마다 pool 을 비워 준다."""
+    if sys.platform == "darwin":
+        import objc
+        return objc.autorelease_pool()
+    return contextlib.nullcontext()
+
+
 def _is_dark_menu_bar() -> bool:
     """현재 macOS 메뉴바가 다크 모드인지. macOS는 Mojave 이후 메뉴바만 따로
     테마를 두지 않고 시스템 전역 외관을 그대로 쓰므로, 전역 설정값 하나만
@@ -168,15 +183,14 @@ def _fmt_pct(pct: int | None) -> str:
     return "--" if pct is None else (f"{pct}%" if pct < 100 else "MAX")
 
 
-def _render_text_native(txt: str, pt_size: float, rgba) -> Image.Image:
-    """macOS 시스템 폰트 렌더러(Core Text/NSAttributedString)로 직접 그린다.
-    PIL로 SFNS.ttf를 흉내내는 대신, 배터리·시계와 완전히 같은 렌더링
-    파이프라인을 그대로 쓰므로 두께·자간·힌팅이 정확히 일치한다."""
-    import AppKit
-    import Foundation
+@functools.lru_cache(maxsize=None)
+def _menubar_font(pt_size: float):
+    """굵은 시스템 폰트 + 고정폭(tabular) 숫자. 크기별로 한 번만 만든다.
 
-    r, g, b, a = (c / 255 for c in rgba)
-    color = AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
+    매번 파이썬 dict/list 로 새 폰트 디스크립터를 만들면 Core Text 의 디스크립터
+    캐시가 변환된 파이썬 객체를 계속 붙잡아 갱신할 때마다 메모리가 남는다."""
+    import AppKit
+
     base_font = AppKit.NSFont.systemFontOfSize_weight_(pt_size, AppKit.NSFontWeightBold)
     # 배터리 잔량 등 다른 메뉴바 수치 표시는 고정폭(tabular) 숫자를 쓴다 - 자릿수가
     # 바뀌어도 숫자 폭이 들쭉날쭉하지 않고 세로로 가지런히 정렬된다.
@@ -186,7 +200,19 @@ def _render_text_native(txt: str, pt_size: float, rgba) -> Image.Image:
              AppKit.NSFontFeatureSelectorIdentifierKey: 0},  # kMonospacedNumbersSelector
         ],
     })
-    font = AppKit.NSFont.fontWithDescriptor_size_(tabular_desc, pt_size) or base_font
+    return AppKit.NSFont.fontWithDescriptor_size_(tabular_desc, pt_size) or base_font
+
+
+def _render_text_native(txt: str, pt_size: float, rgba) -> Image.Image:
+    """macOS 시스템 폰트 렌더러(Core Text/NSAttributedString)로 직접 그린다.
+    PIL로 SFNS.ttf를 흉내내는 대신, 배터리·시계와 완전히 같은 렌더링
+    파이프라인을 그대로 쓰므로 두께·자간·힌팅이 정확히 일치한다."""
+    import AppKit
+    import Foundation
+
+    r, g, b, a = (c / 255 for c in rgba)
+    color = AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
+    font = _menubar_font(pt_size)
     attrs = {AppKit.NSFontAttributeName: font, AppKit.NSForegroundColorAttributeName: color}
     s = Foundation.NSMutableAttributedString.alloc().initWithString_attributes_(txt, attrs)
     # 숫자끼리만 자간을 살짝 좁힌다("%" 앞뒤 간격은 그대로 둔다).
@@ -282,7 +308,11 @@ if sys.platform == "darwin":
 
         @objc.namedSelector(b"showMenuDelayed:")
         def showMenuDelayed_(self, sender):
-            if hasattr(self.icon, "_nsmenu") and self.icon._nsmenu:
+            if self.icon is None:
+                return
+            # 메뉴는 여는 순간 최신 값으로 만든다(아래 WideIcon._update_menu 참고).
+            self.icon._build_menu()
+            if self.icon._nsmenu:
                 self.icon._status_item.popUpStatusItemMenu_(self.icon._nsmenu)
 
         @objc.namedSelector(b"activateButton:")
@@ -340,13 +370,19 @@ if sys.platform == "darwin":
             )
 
         def _update_menu(self):
+            # 20초마다 오는 갱신에서 NSMenu 를 통째로 다시 만들면, PyObjC 가
+            # Objective-C 객체를 만들 때마다 조금씩 남기는 메모리가 쌓인다.
+            # 메뉴 문구(갱신 n분 전 등)는 열 때만 보이므로 여기선 만들지 않고,
+            # 클릭해서 여는 순간 _build_menu() 로 만든다.
+            # status_item 에 직접 setMenu_ 를 지정하면 AppKit 이 클릭 이벤트를 가로채므로
+            # setMenu_(None)으로 두고 popUpStatusItemMenu_ 로 띄운다.
+            self._status_item.setMenu_(None)
+
+        def _build_menu(self):
             callbacks = []
             nsmenu = self._create_menu(self.menu, callbacks)
             self._nsmenu = nsmenu
             self._menu_handle = (nsmenu, callbacks) if nsmenu else None
-            # status_item 에 직접 setMenu_ 를 지정하면 AppKit 이 클릭 이벤트를 가로채므로
-            # setMenu_(None)으로 두고 popUpStatusItemMenu_ 로 띄운다.
-            self._status_item.setMenu_(None)
 
         def _create_menu_item(self, descriptor, callbacks):
             item = super(WideIcon, self)._create_menu_item(descriptor, callbacks)
@@ -527,9 +563,15 @@ def _apply_status(icon: pystray.Icon | None, s) -> None:
     mode = _theme_mode()
     disp = _display_mode()
     if icon_status and icon_status.ok:
-        icon.icon = render_pill(icon_status.session.percent, icon_status.weekly.percent, mode, service, disp)
+        pcts = (icon_status.session.percent, icon_status.weekly.percent)
     else:
-        icon.icon = render_pill(None, None, mode, service, disp)
+        pcts = (None, None)
+    # 표시할 값이 그대로면 아이콘을 다시 그리지 않는다(20초마다 비트맵·NSImage 를
+    # 새로 만들 이유가 없다). render_pill 은 이 인자들만으로 결과가 정해진다.
+    pill_key = (*pcts, mode, service, disp)
+    if getattr(icon, "_pill_key", None) != pill_key:
+        icon.icon = render_pill(*pcts, mode, service, disp)
+        icon._pill_key = pill_key
     icon.title = _tooltip()
     icon.update_menu()
     logging.info("%s | %s", SERVICE_NAMES[service], icon.title.replace("\n", " | "))
@@ -728,7 +770,7 @@ def _refresh_now_impl(icon):
 
 
 def _refresh_now(icon):
-    with _fetch_guard:
+    with _fetch_guard, _objc_pool():
         _fetch_context.service = _current_service()
         try:
             _refresh_now_impl(icon)
@@ -821,7 +863,8 @@ def _worker(icon: pystray.Icon):
         _wake.clear()
         if _stop.is_set():
             return
-        refresh(icon)
+        with _objc_pool():
+            refresh(icon)
 
 
 def _toggle_service(icon):
