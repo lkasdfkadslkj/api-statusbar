@@ -15,35 +15,17 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import ClassVar
+
+import models
+from models import Limit
 
 
 @dataclass
-class Limit:
-    percent: int | None = None
-    resets_at: datetime | None = None
-
-    @property
-    def reset_str(self):
-        if self.resets_at is None:
-            return ""
-        minutes = max(0, math.ceil((self.resets_at - datetime.now(timezone.utc)).total_seconds() / 60))
-        if not minutes:
-            return "리셋 대기 중"
-        days, minutes = divmod(minutes, 1440)
-        hours, minutes = divmod(minutes, 60)
-        parts = ([f"{days}일"] if days else []) + ([f"{hours}시간"] if hours else [])
-        if minutes or not parts:
-            parts.append(f"{minutes}분")
-        return " ".join(parts) + " 후"
-
-
-@dataclass
-class Status:
-    session: Limit
-    weekly: Limit
-    plan: str = ""
-    ok: bool = True
-    error: str | None = None
+class Status(models.Status):
+    """ChatGPT Codex 사용량. 플랜을 모르면 빈 문자열."""
+    plan: str | None = ""
+    SERVICE: ClassVar[str] = "codex"
 
 
 def find_codex():
@@ -121,9 +103,9 @@ def parse_usage(data):
         if pct is not None and (isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(pct)):
             raise ValueError('Codex 사용률 응답 형식 오류')
         reset = value.get('resetsAt')
-        windows[duration] = Limit(None if pct is None else round(max(0, min(100, pct))),
-                                 datetime.fromtimestamp(reset, timezone.utc) if reset is not None else None)
-    return Status(windows.get(300, Limit()), windows.get(10080, Limit()), bucket.get('planType') or '')
+        windows[duration] = Limit(percent=None if pct is None else round(max(0, min(100, pct))),
+                                 resets_at=datetime.fromtimestamp(reset, timezone.utc) if reset is not None else None)
+    return Status(windows.get(300, Limit()), windows.get(10080, Limit()), plan=bucket.get('planType') or '')
 
 
 _fetch_lock = threading.Lock()

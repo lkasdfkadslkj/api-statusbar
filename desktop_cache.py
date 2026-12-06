@@ -12,25 +12,19 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import claude_plan
 import config
-from usage_api import Limit, Status
+from models import Limit, parse_reset_iso, severity
+from usage_api import Status
 
 
 def _cache_path() -> Path:
     """Claude 데스크톱 앱의 usage 캐시 파일 경로."""
-    if sys.platform == "darwin":
-        root = Path.home() / "Library" / "Application Support"
-    else:
-        base = os.environ.get("APPDATA")
-        root = Path(base) if base else Path.home() / "AppData" / "Roaming"
-    return root / "Claude" / "plan-usage-history.json"
+    return Path.home() / "Library" / "Application Support" / "Claude" / "plan-usage-history.json"
 
 
 def _statusline_cache_path() -> Path:
@@ -46,16 +40,6 @@ RUNCAT_CACHE_PATH = Path.home() / ".claude" / "runcat-usage.json"
 STALE_AFTER = 10 * 60
 
 TAIL_BYTES = 4096   # 마지막 샘플 하나를 담기에 충분한 꼬리 크기
-
-
-def _sev(pct: int | None) -> str:
-    if pct is None:
-        return "normal"
-    if pct >= 90:
-        return "critical"
-    if pct >= 75:
-        return "warning"
-    return "normal"
 
 
 def _norm_pct(val) -> int | None:
@@ -75,12 +59,7 @@ def _parse_reset(val) -> datetime | None:
         except (OSError, OverflowError, ValueError):
             return None
     if isinstance(val, str) and val.strip():
-        try:
-            dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
-            dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-            return None if dt.year <= 1970 else dt
-        except ValueError:
-            return None
+        return parse_reset_iso(val.strip())
     return None
 
 
@@ -135,8 +114,8 @@ def _candidate_from_desktop(path: Path) -> tuple[Limit, Limit, float, str, str |
         return None
     if ts_s <= 0:
         return None
-    session = Limit(fh, _sev(fh), None, fh is not None)
-    weekly = Limit(sd, _sev(sd), None, False)
+    session = Limit(fh, severity(fh), None, fh is not None)
+    weekly = Limit(sd, severity(sd), None, False)
     org = last.get("org") if isinstance(last.get("org"), str) else None
     return session, weekly, ts_s, "desktop", org
 
@@ -159,8 +138,8 @@ def _candidate_from_statusline(path: Path) -> tuple[Limit, Limit, float, str, st
         return None
     fh_reset = _parse_reset(fh_obj.get("resets_at"))
     sd_reset = _parse_reset(sd_obj.get("resets_at"))
-    session = Limit(fh, _sev(fh), fh_reset, fh is not None)
-    weekly = Limit(sd, _sev(sd), sd_reset, sd is not None)
+    session = Limit(fh, severity(fh), fh_reset, fh is not None)
+    weekly = Limit(sd, severity(sd), sd_reset, sd is not None)
     return session, weekly, float(raw_t), "claude_code", None
 
 
@@ -191,8 +170,8 @@ def _candidate_from_runcat(path: Path) -> tuple[Limit, Limit, float, str, str | 
                 sd = _norm_pct(norm * 100.0)
     if fh is None and sd is None:
         return None
-    session = Limit(fh, _sev(fh), None, fh is not None)
-    weekly = Limit(sd, _sev(sd), None, sd is not None)
+    session = Limit(fh, severity(fh), None, fh is not None)
+    weekly = Limit(sd, severity(sd), None, sd is not None)
     return session, weekly, updated.timestamp(), "claude_code", None
 
 

@@ -16,12 +16,7 @@ from pathlib import Path
 
 
 def _tray_cache_path() -> Path:
-    if sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support" / "claude-usage-tray"
-    else:
-        appdata = os.environ.get("APPDATA") or str(Path.home())
-        base = Path(appdata) / "claude-usage-tray"
-    return base / "claude_code_usage.json"
+    return Path.home() / "Library" / "Application Support" / "claude-usage-tray" / "claude_code_usage.json"
 
 
 def write_tray_cache(payload: dict) -> None:

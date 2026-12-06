@@ -24,17 +24,13 @@ class PlanTests(unittest.TestCase):
                 path.write_text('{"oauthAccount":{"organizationType":"unknown"}}')
                 self.assertIsNone(claude_plan.read_plan())
 
-    def test_desktop_plan_and_legacy_status(self):
+    def test_desktop_plan(self):
         sample = {'t': 1800000000000, 'org': 'a', 'u': {'fh': 10, 'sd': 2}}
         with patch.object(desktop_cache, '_last_sample_from_tail', return_value=sample), \
              patch.object(claude_plan, 'read_plan', return_value='Pro') as read:
             status, _ = desktop_cache.read_latest()
             self.assertEqual(status.plan, 'Pro')
             read.assert_called_once_with('a')
-            data = usage_api.status_to_dict(status)
-            self.assertEqual(usage_api.status_from_dict(data).plan, 'Pro')
-            del data['plan']
-            self.assertIsNone(usage_api.status_from_dict(data).plan)
 
     def test_menu_and_tooltip_have_no_credit_or_fixed_pro(self):
         import tray

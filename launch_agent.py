@@ -10,8 +10,9 @@ import os
 import plistlib
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+import fileio
 
 LABEL = "com.hanjaekyeong.claudeusage"
 INSTALLED_APP_BIN = Path("/Applications/LLMUsage.app/Contents/MacOS/LLMUsage")
@@ -40,8 +41,6 @@ def resolve_program_arguments() -> list[str]:
 
 def is_enabled() -> bool:
     """현재 로그인 시 자동 실행이 활성화되어 있는지 확인."""
-    if sys.platform != "darwin":
-        return False
     p = plist_path()
     if not p.is_file():
         return False
@@ -58,8 +57,6 @@ def is_enabled() -> bool:
 
 def set_enabled(enabled: bool) -> None:
     """로그인 시 자동 실행 설정을 활성화 또는 비활성화."""
-    if sys.platform != "darwin":
-        return
     p = plist_path()
     if not enabled:
         try:
@@ -75,19 +72,7 @@ def set_enabled(enabled: bool) -> None:
         "KeepAlive": False,
         "ProcessType": "Interactive",
     }
-    raw = plistlib.dumps(payload)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".launchagent-", dir=str(p.parent))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
-        os.replace(tmp, p)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    fileio.atomic_write(p, plistlib.dumps(payload))
 
     # 과거에 launchd override DB에서 비활성화된 적이 있을 경우에만 플래그 해제 (프로세스 즉시 기동 안 함)
     try:

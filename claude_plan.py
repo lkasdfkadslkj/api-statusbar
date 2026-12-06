@@ -1,8 +1,9 @@
 """Claude Code가 저장한 계정 메타데이터에서 플랜만 읽는다. 인증 토큰 접근 없음."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
+
+import fileio
 
 ACCOUNT_PATH = Path.home() / '.claude.json'
 PLAN_NAMES = {
@@ -16,7 +17,8 @@ PLAN_NAMES = {
 
 def read_plan(organization_id: str | None = None) -> str | None:
     try:
-        data = json.loads(ACCOUNT_PATH.read_text(encoding='utf-8'))
+        # ~/.claude.json 은 수백 KB 라 바뀌었을 때만 다시 파싱한다.
+        data = fileio.read_json_cached(ACCOUNT_PATH)
         account = data.get('oauthAccount') if isinstance(data, dict) else None
         if not isinstance(account, dict):
             return None

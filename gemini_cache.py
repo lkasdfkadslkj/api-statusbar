@@ -7,8 +7,9 @@ import time
 from pathlib import Path
 
 import config
-import gemini_api as api
-from gemini_api import Limit, Status
+import fileio
+from gemini_api import Status
+from models import Limit, format_reset_delta, parse_reset_iso
 
 STALE_AFTER = 60 * 60  # 60분
 
@@ -19,8 +20,6 @@ def cache_path() -> Path:
 
 def save_cache(s: Status) -> None:
     try:
-        p = cache_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "t": time.time(),
             "plan": s.plan,
@@ -38,13 +37,9 @@ def save_cache(s: Status) -> None:
                 "reset_str": s.weekly.reset_str,
             },
         }
-        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        fileio.atomic_write(cache_path(), json.dumps(data, ensure_ascii=False))
     except OSError:
         pass
-
-
-def is_stale(age: float) -> bool:
-    return age >= STALE_AFTER
 
 
 def load_cache() -> tuple[Status, float] | None:
@@ -58,8 +53,8 @@ def load_cache() -> tuple[Status, float] | None:
         age = max(0.0, time.time() - t)
         sess = data.get("session") or {}
         week = data.get("weekly") or {}
-        sess_reset = api._iso(sess.get("resets_at"))
-        week_reset = api._iso(week.get("resets_at"))
+        sess_reset = parse_reset_iso(sess.get("resets_at"))
+        week_reset = parse_reset_iso(week.get("resets_at"))
 
         s = Status(
             session=Limit(
@@ -68,7 +63,7 @@ def load_cache() -> tuple[Status, float] | None:
                 resets_at=sess_reset,
                 is_active=True,
                 reset_str=(
-                    api.format_reset_delta(sess_reset)
+                    format_reset_delta(sess_reset)
                     if sess_reset is not None
                     else sess.get("reset_str")
                 ),
@@ -79,7 +74,7 @@ def load_cache() -> tuple[Status, float] | None:
                 resets_at=week_reset,
                 is_active=True,
                 reset_str=(
-                    api.format_reset_delta(week_reset)
+                    format_reset_delta(week_reset)
                     if week_reset is not None
                     else week.get("reset_str")
                 ),
@@ -93,17 +88,8 @@ def load_cache() -> tuple[Status, float] | None:
         return None
 
 
-def read_latest() -> tuple[Status, float] | None:
-    """최신 Gemini 상태 및 나이(초) 반환."""
-    s = api.get_status()
-    if s.ok:
-        save_cache(s)
-        return s, 0.0
-    return load_cache()
-
-
 if __name__ == "__main__":
-    res = read_latest()
+    res = load_cache()
     if res:
         st, age = res
         print(f"5h: {st.session.percent}% | Weekly: {st.weekly.percent}% | Age: {age:.0f}s")

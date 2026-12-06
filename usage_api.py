@@ -9,11 +9,10 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
-from datetime import datetime, timezone
-
-import token_store
 import claude_plan
+import models
+import token_store
+from models import Limit, none_limit
 
 CRED_PATH = token_store.CRED_PATH
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -36,34 +35,9 @@ def fetch_usage(force_refresh: bool = False) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-@dataclass
-class Limit:
-    percent: int | None
-    severity: str          # normal | warning | ... (API 제공)
-    resets_at: datetime | None
-    is_active: bool
-
-
-@dataclass
-class Status:
-    session: Limit         # 5시간 제한
-    weekly: Limit          # 주간·전체 모델
-    credit_used: float
-    credit_limit: float
-    ok: bool = True
-    error: str | None = None
-    retry_after: int | None = None   # 429 시 서버가 지정한 대기 초
-    plan: str | None = None
-
-
-def _iso(s: str | None) -> datetime | None:
-    if not s:
-        return None
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+class Status(models.Status):
+    """Claude 사용량."""
+    SERVICE = "claude"
 
 
 def _limit_from(section: dict | None, lim: dict | None) -> Limit:
@@ -75,7 +49,7 @@ def _limit_from(section: dict | None, lim: dict | None) -> Limit:
     return Limit(
         percent=None if pct is None else round(pct),
         severity=lim.get("severity", "normal"),
-        resets_at=_iso(lim.get("resets_at") or section.get("resets_at")),
+        resets_at=models.parse_iso(lim.get("resets_at") or section.get("resets_at")),
         is_active=bool(lim.get("is_active", True)),
     )
 
@@ -92,7 +66,7 @@ def get_status() -> Status:
                 raise
             data = fetch_usage(force_refresh=True)
     except token_store.AuthError as e:
-        return Status(_none_limit(), _none_limit(), 0, 0,
+        return Status(none_limit(), none_limit(), 0, 0,
                       ok=False, error=str(e)[:80])
     except urllib.error.HTTPError as e:
         retry = None
@@ -103,10 +77,10 @@ def get_status() -> Status:
                 retry = None
         msg = ("토큰 만료 · claude 재로그인 필요" if e.code == 401
                else f"HTTP {e.code}")
-        return Status(_none_limit(), _none_limit(), 0, 0,
+        return Status(none_limit(), none_limit(), 0, 0,
                       ok=False, error=msg, retry_after=retry)
     except Exception as e:
-        return Status(_none_limit(), _none_limit(), 0, 0,
+        return Status(none_limit(), none_limit(), 0, 0,
                       ok=False, error=str(e)[:80])
 
     limits = [l for l in (data.get("limits") or []) if isinstance(l, dict)]
@@ -132,27 +106,6 @@ def get_status() -> Status:
     credit_limit = limit.get("amount_minor", 0) / (10 ** limit.get("exponent", 2))
 
     return Status(session, weekly, credit_used, credit_limit, plan=claude_plan.read_plan())
-
-
-def _none_limit() -> Limit:
-    return Limit(None, "normal", None, False)
-
-
-def status_to_dict(s: Status) -> dict:
-    def lim(l: Limit) -> dict:
-        return {"percent": l.percent, "severity": l.severity,
-                "resets_at": l.resets_at.isoformat() if l.resets_at else None,
-                "is_active": l.is_active}
-    return {"session": lim(s.session), "weekly": lim(s.weekly),
-            "credit_used": s.credit_used, "credit_limit": s.credit_limit, "plan": s.plan}
-
-
-def status_from_dict(d: dict) -> Status:
-    def lim(x: dict) -> Limit:
-        return Limit(x.get("percent"), x.get("severity", "normal"),
-                     _iso(x.get("resets_at")), x.get("is_active", True))
-    return Status(lim(d["session"]), lim(d["weekly"]),
-                  d.get("credit_used", 0), d.get("credit_limit", 0), plan=d.get("plan"))
 
 
 if __name__ == "__main__":

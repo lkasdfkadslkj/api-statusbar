@@ -6,55 +6,38 @@
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
 import os
+import pty
 import re
 import select
 import shlex
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
+import termios
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-if sys.platform != "win32":
-    import fcntl
-    import pty
-    import termios
-
-
-@dataclass
-class Limit:
-    percent: int | None          # 사용 퍼센트 (0~100)
-    severity: str                # normal | warning | critical
-    resets_at: datetime | None   # 리셋 예정 시각 (UTC)
-    is_active: bool = True
-    reset_str: str | None = None # e.g. "3시간 51분 후", "6일 22시간 후"
+import models
+from models import Limit, format_reset_delta, none_limit, parse_reset_iso, severity
 
 
-@dataclass
-class Status:
-    session: Limit               # 5시간 제한 (Five Hour Limit)
-    weekly: Limit                # 주간 제한 (Weekly Limit)
-    credit_used: float = 0.0
-    credit_limit: float = 0.0
-    ok: bool = True
-    error: str | None = None
-    retry_after: int | None = None
-    plan: str | None = None
-    account: str | None = None   # 로그인 계정 식별용 비가역 해시 (원문 이메일 미저장)
+
+class Status(models.Status):
+    """Gemini 사용량."""
+    SERVICE = "gemini"
 
 
 # language_server 연결 캐시 (csrf_token, port)
-_ls_cache: dict[str, any] = {"csrf": None, "port": None, "checked_at": 0.0}
+_ls_cache: dict[str, Any] = {"csrf": None, "port": None, "checked_at": 0.0}
 _last_discover_error: str | None = None
 
 
@@ -62,60 +45,6 @@ def _hash_account(email: str | None) -> str | None:
     if not isinstance(email, str) or not email.strip():
         return None
     return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:16]
-
-
-def _iso(s: str | None) -> datetime | None:
-    if not s:
-        return None
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-        # 미사용 구간의 초기값(1970-01-01T00:00:00Z)은 활성 리셋 시각이 아님
-        if dt.year <= 1970:
-            return None
-        return dt
-    except ValueError:
-        return None
-
-
-def format_reset_delta(dt: datetime | None) -> str | None:
-    """리셋 시각까지 남은 시간을 'N일 N시간 후' 또는 'N시간 N분 후' 문자열로 포맷."""
-    if dt is None:
-        return None
-    now = datetime.now(timezone.utc)
-    diff = dt - now
-    total_seconds = int(diff.total_seconds())
-    if total_seconds <= -60:
-        return "리셋 경과"
-    if total_seconds <= 0:
-        return "곧 리셋"
-
-    days = total_seconds // 86400
-    hours = (total_seconds % 86400) // 3600
-    minutes = (total_seconds % 3600) // 60
-
-    if days > 0:
-        return f"{days}일 {hours}시간 후"
-    if hours > 0:
-        return f"{hours}시간 {minutes}분 후"
-    if minutes > 0:
-        return f"{minutes}분 후"
-    return f"{total_seconds}초 후"
-
-
-def _sev(pct: int | None) -> str:
-    """사용 퍼센트(%) 기준 심각도."""
-    if pct is None:
-        return "normal"
-    if pct >= 90:
-        return "critical"
-    if pct >= 75:
-        return "warning"
-    return "normal"
-
-
-def _none_limit() -> Limit:
-    return Limit(None, "normal", None, False, None)
 
 
 def find_agy() -> str | None:
@@ -139,8 +68,6 @@ def fetch_agy_statusline(timeout: float = 12.0) -> dict:
     프롬프트를 전송하지 않으므로 모델 토큰 소모가 0이며, 사용자 `settings.json`이나
     `~/.gemini/antigravity-cli/log`에 파일을 남기지 않는다.
     """
-    if sys.platform == "win32":
-        raise FileNotFoundError("Windows에서는 agy PTY 조회를 지원하지 않습니다.")
     agy_bin = find_agy()
     if not agy_bin:
         raise FileNotFoundError("agy CLI가 설치되어 있지 않습니다.")
@@ -280,10 +207,10 @@ def parse_statusline_quota(data: dict) -> Status:
     """공식 `agy` statusLine JSON의 `quota`, `plan_tier`, `email` 파싱."""
     quota = data.get("quota")
     if not isinstance(quota, dict) or not quota:
-        return Status(_none_limit(), _none_limit(), ok=False, error="Gemini 쿼터 항목 없음")
+        return Status(none_limit(), none_limit(), ok=False, error="Gemini 쿼터 항목 없음")
 
-    session_lim = _none_limit()
-    weekly_lim = _none_limit()
+    session_lim = none_limit()
+    weekly_lim = none_limit()
     saw_gemini = False
 
     for bid, b in quota.items():
@@ -295,7 +222,7 @@ def parse_statusline_quota(data: dict) -> Status:
         saw_gemini = True
 
         if b.get("disabled"):
-            lim = _none_limit()
+            lim = none_limit()
         else:
             rem_frac = b.get("remaining_fraction")
             valid = (
@@ -304,10 +231,10 @@ def parse_statusline_quota(data: dict) -> Status:
                 and math.isfinite(rem_frac)
             )
             pct = max(0, min(100, round((1.0 - float(rem_frac)) * 100))) if valid else None
-            resets_at = _iso(b.get("reset_time"))
+            resets_at = parse_reset_iso(b.get("reset_time"))
             lim = Limit(
                 percent=pct,
-                severity=_sev(pct),
+                severity=severity(pct),
                 resets_at=resets_at,
                 is_active=True,
                 reset_str=format_reset_delta(resets_at),
@@ -319,7 +246,7 @@ def parse_statusline_quota(data: dict) -> Status:
             weekly_lim = lim
 
     if not saw_gemini:
-        return Status(_none_limit(), _none_limit(), ok=False, error="Gemini 쿼터 그룹 없음")
+        return Status(none_limit(), none_limit(), ok=False, error="Gemini 쿼터 그룹 없음")
 
     raw_plan = data.get("plan_tier")
     plan = raw_plan.strip() if isinstance(raw_plan, str) and raw_plan.strip() else None
@@ -333,6 +260,37 @@ def parse_statusline_quota(data: dict) -> Status:
         plan=plan,
         account=account,
     )
+
+
+_LS_URL = "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}"
+
+
+def _ls_post(port: int, csrf: str, method: str, timeout: float):
+    """로컬 Antigravity Language Server 의 Connect RPC 를 빈 요청으로 호출한다."""
+    req = urllib.request.Request(
+        _LS_URL.format(port=port, method=method),
+        data=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-codeium-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _ls_quota(csrf: str, port: int) -> dict:
+    with _ls_post(port, csrf, "RetrieveUserQuotaSummary", 5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _discover_and_cache() -> tuple[str | None, int | None]:
+    csrf, port = _discover_language_server()
+    if csrf and port:
+        _ls_cache["csrf"] = csrf
+        _ls_cache["port"] = port
+    return csrf, port
 
 
 def _discover_language_server() -> tuple[str | None, int | None]:
@@ -383,19 +341,8 @@ def _discover_language_server() -> tuple[str | None, int | None]:
                 ports.append(p)
 
     for port in ports:
-        url = f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
-        req = urllib.request.Request(
-            url,
-            data=b"{}",
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-codeium-csrf-token": csrf,
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with _ls_post(port, csrf, "RetrieveUserQuotaSummary", 1.5) as resp:
                 if resp.status == 200:
                     return csrf, port
         except Exception:
@@ -412,50 +359,20 @@ def fetch_quota_summary() -> dict:
 
     csrf = _ls_cache.get("csrf")
     port = _ls_cache.get("port")
-
     if not csrf or not port:
-        csrf, port = _discover_language_server()
-        if csrf and port:
-            _ls_cache["csrf"] = csrf
-            _ls_cache["port"] = port
-
+        csrf, port = _discover_and_cache()
     if not csrf or not port:
         raise RuntimeError(_last_discover_error or "Antigravity Language Server를 찾을 수 없습니다.")
 
-    url = f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
-    req = urllib.request.Request(
-        url,
-        data=b"{}",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-codeium-csrf-token": csrf,
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return _ls_quota(csrf, port)
     except Exception as e:
+        # 서버가 재시작돼 포트/토큰이 바뀌었을 수 있다. 한 번만 다시 찾아 재시도한다.
         _ls_cache["csrf"] = None
         _ls_cache["port"] = None
-        csrf, port = _discover_language_server()
+        csrf, port = _discover_and_cache()
         if csrf and port:
-            _ls_cache["csrf"] = csrf
-            _ls_cache["port"] = port
-            url = f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
-            req2 = urllib.request.Request(
-                url,
-                data=b"{}",
-                headers={
-                    "Content-Type": "application/json",
-                    "Connect-Protocol-Version": "1",
-                    "x-codeium-csrf-token": csrf,
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=5) as resp2:
-                return json.loads(resp2.read().decode("utf-8"))
+            return _ls_quota(csrf, port)
         raise e
 
 
@@ -478,12 +395,8 @@ def fetch_plan() -> str | None:
     csrf, port = _ls_cache.get("csrf"), _ls_cache.get("port")
     if not csrf or not port:
         return None
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
-        data=b"{}", headers={"Content-Type": "application/json",
-        "Connect-Protocol-Version": "1", "x-codeium-csrf-token": csrf}, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with _ls_post(port, csrf, "GetUserStatus", 5) as response:
             return parse_plan(json.load(response))
     except (OSError, ValueError, TypeError, AttributeError):
         return None
@@ -494,7 +407,7 @@ def get_status() -> Status:
     try:
         data = fetch_quota_summary()
     except Exception as e:
-        return Status(_none_limit(), _none_limit(), ok=False, error=str(e)[:80])
+        return Status(none_limit(), none_limit(), ok=False, error=str(e)[:80])
 
     if "quota" in data and "response" not in data:
         return parse_statusline_quota(data)
@@ -512,11 +425,11 @@ def get_status() -> Status:
         target_group = groups[0]
 
     if not target_group:
-        return Status(_none_limit(), _none_limit(), ok=False, error="Gemini 쿼터 그룹 없음")
+        return Status(none_limit(), none_limit(), ok=False, error="Gemini 쿼터 그룹 없음")
 
     buckets = target_group.get("buckets") or []
-    session_lim = _none_limit()
-    weekly_lim = _none_limit()
+    session_lim = none_limit()
+    weekly_lim = none_limit()
 
     for b in buckets:
         window = b.get("window", "")
@@ -525,12 +438,12 @@ def get_status() -> Status:
 
         rem_frac = b.get("remainingFraction")
         pct = max(0, min(100, round((1.0 - rem_frac) * 100))) if rem_frac is not None else None
-        resets_at = _iso(b.get("resetTime"))
+        resets_at = parse_reset_iso(b.get("resetTime"))
         reset_str = format_reset_delta(resets_at)
 
         lim = Limit(
             percent=pct,
-            severity=_sev(pct),
+            severity=severity(pct),
             resets_at=resets_at,
             is_active=not b.get("disabled", False),
             reset_str=reset_str,

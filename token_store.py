@@ -4,8 +4,7 @@
 Claude Code 본체의 몫이고, rotating refresh 토큰을 우리가 덮어쓰면 본체 로그인이
 풀릴 수 있다.
 
-문제: Claude Code 를 데스크톱 앱 번들
-(`%APPDATA%/Claude/claude-code/<ver>/claude.exe`)로 실행하면 인증이 Electron 세션
+문제: Claude Code 를 데스크톱 앱에 번들된 실행 파일로 쓰면 인증이 Electron 세션
 쪽에 있어서 `.credentials.json` 이 갱신되지 않는다(실측: 5일간 mtime 불변).
 액세스 토큰은 하루가 안 돼 만료되므로 그 뒤 `/usage` 호출이 전부 401 이 된다.
 
@@ -20,7 +19,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -29,6 +27,7 @@ import urllib.request
 from pathlib import Path
 
 import config
+import fileio
 
 CRED_PATH = Path.home() / ".claude" / ".credentials.json"
 # macOS의 npm/네이티브 설치판 claude CLI는 파일 대신 키체인에 토큰을 남긴다
@@ -90,10 +89,7 @@ def _from_credentials() -> dict | None:
 
 def _from_keychain() -> dict | None:
     """macOS 키체인의 "Claude Code-credentials" 항목. 계정 소유자만 읽을 수
-    있고(최초 접근 시 macOS 가 승인 팝업을 띄울 수 있음), 다른 플랫폼에선
-    시도하지 않는다."""
-    if sys.platform != "darwin":
-        return None
+    있다(최초 접근 시 macOS 가 승인 팝업을 띄울 수 있음)."""
     try:
         out = subprocess.run(
             ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
@@ -122,14 +118,14 @@ def _from_cache() -> dict | None:
 
 
 def _save(tok: dict) -> None:
+    # 회전된 refresh 토큰은 이 파일에만 남는다. 쓰다가 깨지면 재로그인해야 하므로
+    # 원자적으로 교체하고, 토큰이라 소유자만 읽을 수 있게(0600) 둔다.
     try:
-        p = _cache_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({
+        fileio.atomic_write(_cache_path(), json.dumps({
             "accessToken": tok["accessToken"],
             "refreshToken": tok["refreshToken"],
             "expiresAt": int(tok["expiresAt"] * 1000),
-        }, ensure_ascii=False), encoding="utf-8")
+        }, ensure_ascii=False))
     except OSError:
         pass          # 저장 실패해도 이번 호출은 살아있는 토큰으로 진행
 

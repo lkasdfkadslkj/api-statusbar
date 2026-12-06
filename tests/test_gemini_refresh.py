@@ -7,15 +7,16 @@ from unittest.mock import patch
 
 import gemini_api as api
 import gemini_cache
+import models
 import tray
 
 
 def make_status(session_pct=None, weekly_pct=None, *, session_reset=None,
                 weekly_reset=None, session_reset_str=None, weekly_reset_str=None,
                 plan="Google AI Pro", account="acc1", error=None):
-    sess = api.Limit(session_pct, api._sev(session_pct), session_reset,
+    sess = api.Limit(session_pct, models.severity(session_pct), session_reset,
                      session_pct is not None, session_reset_str)
-    week = api.Limit(weekly_pct, api._sev(weekly_pct), weekly_reset,
+    week = api.Limit(weekly_pct, models.severity(weekly_pct), weekly_reset,
                      weekly_pct is not None, weekly_reset_str)
     return api.Status(sess, week, ok=error is None, error=error, plan=plan, account=account)
 
@@ -49,7 +50,7 @@ class GeminiCacheAndDiscoverTests(unittest.TestCase):
                 loaded = gemini_cache.load_cache()
         self.assertIsNotNone(loaded)
         st, age = loaded
-        self.assertTrue(gemini_cache.is_stale(age))
+        self.assertGreaterEqual(age, gemini_cache.STALE_AFTER)
         self.assertEqual(st.account, "abcd1234efgh5678")
         self.assertEqual(st.weekly.reset_str, "리셋 경과")
         self.assertNotEqual(st.session.reset_str, "오래된 문구")

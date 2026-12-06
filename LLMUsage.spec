@@ -14,7 +14,13 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # macOS 앱에서 쓰지 않는 Pillow 확장(글꼴 렌더링·webp·avif·색 관리 등)과 그 dylib 를 뺀다.
+    # Pillow 는 이 모듈들이 없으면 해당 기능만 끈 채 정상 동작한다(ImportError 를 스스로 처리).
+    excludes=[
+        'PIL._imagingft', 'PIL._webp', 'PIL._avif', 'PIL._imagingcms',
+        'PIL._imagingmath', 'PIL._imagingmorph', 'PIL._imagingtk',
+        'PIL.ImageTk', 'PIL.ImageQt', 'tkinter',
+    ],
     noarchive=False,
     optimize=0,
 )

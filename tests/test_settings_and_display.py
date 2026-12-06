@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import config
 import launch_agent
+import pill
 import settings_window
 import tray
 
@@ -82,9 +83,9 @@ class RenderPillDisplayModeTests(unittest.TestCase):
 
                     self.assertEqual(both_default.size, both_explicit.size)
                     self.assertEqual(both_default.tobytes(), both_explicit.tobytes())
-                    self.assertEqual(both_default.height, tray.PILL_H)
-                    self.assertEqual(only_sess.height, tray.PILL_H)
-                    self.assertEqual(only_week.height, tray.PILL_H)
+                    self.assertEqual(both_default.height, pill.PILL_H)
+                    self.assertEqual(only_sess.height, pill.PILL_H)
+                    self.assertEqual(only_week.height, pill.PILL_H)
 
                     # 단일 항목 모드는 2열 모드보다 반드시 좁아야 하며 알파 픽셀이 잘리지 않아야 한다.
                     self.assertLess(only_sess.width, both_default.width)

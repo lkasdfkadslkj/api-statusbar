@@ -50,7 +50,7 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
    - **테마**: 자동(시스템 설정 따름) / 라이트 / 다크
    - **지금 새로고침**: 실시간 최신 사용량 강제 갱신
    - **설정…**: 네이티브 설정 창 열기 (메뉴바 표시 항목 선택 `5시간+주간`/`5시간만`/`주간만`, 로그인 시 자동 실행, 갱신 주기 설정, 기본값 복원, 원본 JSON 파일 열기 지원)
-   - **종료**: 위젯 종료
+   - **종료**: 앱 종료
 
 ## 설정 (`설정…` 창 및 `config.json`)
 
@@ -63,7 +63,14 @@ macOS 메뉴바에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) �
 
 ## 파일 구성
 
-- `tray.py` — 메인. macOS 메뉴바 트레이 아이콘(pystray) 및 UI/이벤트 제어
+- `tray.py` — 메인. 서비스별 조회·갱신 정책, 메뉴/툴팁 문구, 이벤트 처리
+- `pill.py` — 메뉴바 필(pill) 아이콘 렌더링(서비스 글리프 + 사용률)
+- `statusitem.py` — pystray macOS 상태 아이템 확장(가로로 긴 아이콘, 더블클릭 전환, 열 때 메뉴 생성)
+- `settings_window.py` — 네이티브 AppKit 설정 창
+- `launch_agent.py` — 로그인 시 자동 실행(LaunchAgent) 등록/해제
+- `models.py` — 서비스 공용 사용량 모델(`Limit`/`Status`)과 리셋 시각·심각도 유틸
+- `fileio.py` — 원자적 파일 쓰기(0600), 바뀐 때만 다시 읽는 JSON 캐시
+- `claude_statusline.py` — Claude Code `statusLine`에서 실행되는 실시간 사용량 기록 스크립트(단독 실행용이라 앱 모듈에 의존하지 않음)
 - `codex_api.py` — Codex App Server 조회 및 사용량 캐시
 - `gemini_api.py` — Gemini 5시간/주간 쿼터 조회 (Antigravity 로컬 Language Server RPC 연동)
 - `gemini_cache.py` — Gemini 사용량 로컬 캐시 관리

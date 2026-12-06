@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import gemini_api as api
+import models
 import gemini_cache
 
 
@@ -31,6 +32,6 @@ class GeminiPlanTests(unittest.TestCase):
         import codex_api
         with patch.object(tray, '_current_service', return_value='codex'), patch.dict(tray._state, {'status': codex_api.Status(codex_api.Limit(), codex_api.Limit(), plan='plus')}):
             self.assertEqual(tray._mi_plan(None), 'ChatGPT 플랜: Plus')
-        status = api.Status(api._none_limit(), api._none_limit(), plan='Google AI Pro')
+        status = api.Status(models.none_limit(), models.none_limit(), plan='Google AI Pro')
         with patch.object(tray, '_current_service', return_value='gemini'), patch.dict(tray._state, {'status': status}):
             self.assertEqual(tray._mi_plan(None), 'Gemini 플랜: Google AI Pro')
