@@ -22,6 +22,7 @@ PAD_X = 0
 GLYPH_D = 14 * SCALE
 GAP = 6 * SCALE
 COL_GAP = 5 * SCALE
+ITEM_GAP = 11 * SCALE
 
 LIGHT = {"fg": (28, 28, 30, 255)}
 DARK = {"fg": (245, 245, 247, 255)}
@@ -152,4 +153,30 @@ def render_pill(
         img.alpha_composite(glyph, (round(x), round((PILL_H - glyph.height) / 2)))
         x += glyph.width + COL_GAP
     img.info["is_template"] = template
+    return img
+
+
+def render_pills(
+    items: list[tuple[str, int | None, int | None]] | tuple[tuple[str, int | None, int | None], ...],
+    mode: str,
+    display_mode: str = "both",
+) -> Image.Image:
+    """선택된 여러 서비스의 필 아이콘을 하나의 이미지로 가로 직렬 합성한다."""
+    if not items:
+        return render_pill(None, None, mode, "claude", display_mode)
+    if len(items) == 1:
+        service, session_pct, weekly_pct = items[0]
+        return render_pill(session_pct, weekly_pct, mode, service, display_mode)
+
+    segments = [
+        render_pill(session_pct, weekly_pct, mode, service, display_mode)
+        for service, session_pct, weekly_pct in items
+    ]
+    total_w = sum(seg.width for seg in segments) + ITEM_GAP * (len(segments) - 1)
+    img = Image.new("RGBA", (total_w, PILL_H), (0, 0, 0, 0))
+    x = 0
+    for seg in segments:
+        img.alpha_composite(seg, (x, 0))
+        x += seg.width + ITEM_GAP
+    img.info["is_template"] = (mode == "auto")
     return img

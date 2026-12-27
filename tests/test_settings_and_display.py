@@ -161,6 +161,7 @@ class SettingsWindowControllerTests(unittest.TestCase):
 
                 after = config.load()
                 self.assertEqual(after["service"], "gemini")     # 모델 설정 보존!
+                self.assertEqual(after["services"], ["gemini"])  # 복수 모델 목록 보존!
                 self.assertEqual(after["theme"], "dark")         # 테마 설정 보존!
                 self.assertEqual(after["widget_x"], 321)         # 숨겨진 키 보존!
                 self.assertEqual(after["menubar_display"], "session")
@@ -169,6 +170,237 @@ class SettingsWindowControllerTests(unittest.TestCase):
                 self.assertEqual(after["poll_seconds"], 900)
                 set_autostart.assert_called_once_with(True)
                 saved_cb.assert_called_once()
+
+
+class MultiSelectTests(unittest.TestCase):
+    def test_config_normalize_services_order_dedup_and_fallback(self):
+        # 레거시 설정(services 없음)은 기존 service 단일 선택으로 마이그레이션
+        legacy = config.normalize({"service": "codex"})
+        self.assertEqual(legacy["service"], "codex")
+        self.assertEqual(legacy["services"], ["codex"])
+
+        # 임의 순서·중복·잘못된 값은 고정 순서(claude -> gemini -> codex)로 정규화
+        multi = config.normalize({
+            "service": "gemini",
+            "services": ["codex", "invalid", "claude", "codex"],
+        })
+        self.assertEqual(multi["services"], ["claude", "codex"])
+        self.assertEqual(multi["service"], "claude")
+
+        # 빈 목록이나 잘못된 값만 있으면 fallback service 1개 유지
+        empty = config.normalize({"service": "gemini", "services": []})
+        self.assertEqual(empty["services"], ["gemini"])
+        self.assertEqual(empty["service"], "gemini")
+
+        # 설정 창 저장 시 복수 선택 services 보존
+        merged = settings_window.apply_gui_changes(
+            multi,
+            menubar_display="session",
+            desktop_cache_check=30,
+            gemini_poll_seconds=600,
+            poll_seconds=1200,
+        )
+        self.assertEqual(merged["services"], ["claude", "codex"])
+        self.assertEqual(merged["menubar_display"], "session")
+
+    def test_render_pills_inline_layout_and_single_parity(self):
+        single = pill.render_pills([("codex", 12, 34)], "auto", "both")
+        direct = pill.render_pill(12, 34, "auto", "codex", "both")
+        self.assertEqual(single.size, direct.size)
+        self.assertEqual(single.tobytes(), direct.tobytes())
+        self.assertTrue(single.info["is_template"])
+
+        two = pill.render_pills([("claude", 12, 34), ("codex", 0, 0)], "dark", "both")
+        three = pill.render_pills(
+            [("claude", 12, 34), ("gemini", 5, 83), ("codex", 0, 0)], "dark", "both"
+        )
+        three_sess = pill.render_pills(
+            [("claude", 12, 34), ("gemini", 5, 83), ("codex", 0, 0)], "dark", "session"
+        )
+        self.assertEqual(two.height, pill.PILL_H)
+        self.assertEqual(three.height, pill.PILL_H)
+        self.assertEqual(three_sess.height, pill.PILL_H)
+        self.assertFalse(three.info["is_template"])
+        self.assertGreater(two.width, single.width)
+        self.assertGreater(three.width, two.width)
+        self.assertLess(three_sess.width, three.width)
+        for im in (two, three, three_sess):
+            bbox = im.getchannel("A").getbbox()
+            self.assertIsNotNone(bbox)
+            self.assertGreaterEqual(bbox[0], 0)
+            self.assertLessEqual(bbox[2], im.width)
+
+    def test_toggle_selection_keeps_at_least_one_and_builds_multi_menu(self):
+        import codex_api
+        import gemini_api
+        import pystray
+        import usage_api
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config.json"
+            cfg_file.write_text(json.dumps({"service": "codex"}), encoding="utf-8")
+
+            c_st = usage_api.Status(
+                usage_api.Limit(12, "normal", None, True),
+                usage_api.Limit(34, "normal", None, True),
+                plan="Max",
+            )
+            g_st = gemini_api.Status(
+                gemini_api.Limit(5, "normal", None, True),
+                gemini_api.Limit(83, "warning", None, True),
+                plan="Google AI Pro",
+            )
+            x_st = codex_api.Status(
+                codex_api.Limit(0, "normal", None, True),
+                codex_api.Limit(0, "normal", None, True),
+                plan="team",
+            )
+
+            with patch.object(config, "config_path", return_value=cfg_file), \
+                 patch.object(tray, "_service_status", {"claude": c_st, "gemini": g_st, "codex": x_st}), \
+                 patch.object(tray, "_service_display_status", {"claude": c_st, "gemini": g_st, "codex": x_st}), \
+                 patch.object(tray, "_state", {"status": x_st}):
+                # 마지막 1개(codex) 해제는 무시되어야 함
+                res = tray._set_service_enabled("codex", False, None)
+                self.assertEqual(res, ["codex"])
+                self.assertEqual(config.load()["services"], ["codex"])
+
+                # claude 추가 -> 고정 순서 ["claude", "codex"]
+                res = tray._set_service_enabled("claude", True, None)
+                self.assertEqual(res, ["claude", "codex"])
+                self.assertEqual(config.load()["services"], ["claude", "codex"])
+                self.assertEqual(config.load()["service"], "claude")
+
+                # 툴팁과 메뉴에 두 모델이 모두 포함됨
+                tip = tray._tooltip()
+                self.assertIn("Claude 사용량", tip)
+                self.assertIn("Codex 사용량", tip)
+
+                dummy = pystray.Menu()
+                items = tray._build_menu_items(dummy, dummy)
+                texts = [it.text for it in items if it is not pystray.Menu.SEPARATOR]
+                self.assertIn("Claude · Max", texts)
+                self.assertIn("Codex · Team", texts)
+
+                # 복수 선택 상태에서는 더블클릭이 선택 구성을 유지하고 새로고침만 호출
+                with patch.object(tray, "_do_refresh") as refresh_mock:
+                    tray._toggle_service(None)
+                    refresh_mock.assert_called_once()
+                    self.assertEqual(config.load()["services"], ["claude", "codex"])
+
+                # 선택 해제된 gemini 의 응답은 _apply_status 에서 무시되어야 함
+                tray._apply_status(None, g_st, "gemini")
+                self.assertEqual(config.load()["services"], ["claude", "codex"])
+
+                # codex 해제 -> claude 단일 선택 복귀
+                res = tray._set_service_enabled("codex", False, None)
+                self.assertEqual(res, ["claude"])
+                self.assertEqual(config.load()["services"], ["claude"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS AppKit 전용 테스트")
+    def test_checkbox_submenu_stays_in_sync_and_locks_last_item(self):
+        import AppKit
+        import statusitem
+
+        AppKit.NSApplication.sharedApplication()
+        selected = ["codex"]
+
+        def on_toggle(key, checked):
+            if checked and key not in selected:
+                selected.append(key)
+            elif not checked and key in selected and len(selected) > 1:
+                selected.remove(key)
+            return [s for s in config.SERVICES if s in selected]
+
+        submenu, ctrl = statusitem.build_checkbox_submenu(
+            [("claude", "Claude"), ("gemini", "Gemini"), ("codex", "Codex")],
+            selected,
+            on_toggle,
+        )
+        self.assertEqual(submenu.numberOfItems(), 3)
+        # 초기: codex 만 체크 + 마지막 1개이므로 비활성
+        self.assertEqual(ctrl._buttons["codex"].state(), AppKit.NSControlStateValueOn)
+        self.assertFalse(ctrl._buttons["codex"].isEnabled())
+        self.assertTrue(ctrl._buttons["claude"].isEnabled())
+        self.assertTrue(ctrl._buttons["gemini"].isEnabled())
+
+        # Claude 체크 -> 2개 선택, 모든 체크박스 활성
+        ctrl._buttons["claude"].performClick_(None)
+        self.assertEqual(selected, ["codex", "claude"])
+        self.assertTrue(ctrl._buttons["codex"].isEnabled())
+        self.assertTrue(ctrl._buttons["claude"].isEnabled())
+
+        # Codex 해제 -> Claude 만 남아 Claude 비활성
+        ctrl._buttons["codex"].performClick_(None)
+        self.assertEqual(selected, ["claude"])
+        self.assertFalse(ctrl._buttons["claude"].isEnabled())
+        self.assertTrue(ctrl._buttons["codex"].isEnabled())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS AppKit 전용 테스트")
+    def test_wide_icon_custom_submenu_keeps_menu_callback_tags_aligned(self):
+        import AppKit
+        import pystray
+        import statusitem
+
+        AppKit.NSApplication.sharedApplication()
+        called = []
+
+        theme_menu = pystray.Menu(
+            pystray.MenuItem("자동", lambda icon, item: called.append("auto")),
+            pystray.MenuItem("다크", lambda icon, item: called.append("dark")),
+        )
+        fallback_model_menu = pystray.Menu(
+            *(
+                pystray.MenuItem(
+                    tray.SERVICE_NAMES[svc],
+                    tray._toggle_service_handler(svc),
+                    checked=tray._service_checked(svc),
+                )
+                for svc in tray.SERVICES
+            )
+        )
+        menu = pystray.Menu(
+            pystray.MenuItem("정보", None, enabled=True),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("모델 선택", fallback_model_menu),
+            pystray.MenuItem("테마", theme_menu),
+            pystray.MenuItem("지금 새로고침", lambda icon, item: called.append("refresh")),
+            pystray.MenuItem("종료", lambda icon, item: called.append("quit")),
+        )
+
+        icon = statusitem.WideIcon(
+            "test_wide_icon",
+            icon=pill.render_pill(0, 0, "auto", "claude"),
+            menu=menu,
+            custom_submenus={
+                "모델 선택": lambda: statusitem.build_checkbox_submenu(
+                    [("claude", "Claude"), ("gemini", "Gemini"), ("codex", "Codex")],
+                    ["claude"],
+                    lambda k, c: ["claude"],
+                )
+            },
+        )
+        try:
+            icon._build_menu()
+            nsmenu, callbacks, retainers = icon._menu_handle
+            self.assertEqual(len(retainers), 1)
+            # "모델 선택" 의 서브메뉴가 커스텀 NSView 체크박스 3개로 교체되었는지 확인
+            model_item = nsmenu.itemWithTitle_("모델 선택")
+            self.assertIsNotNone(model_item)
+            self.assertEqual(model_item.submenu().numberOfItems(), 3)
+            self.assertIsNotNone(model_item.submenu().itemAtIndex_(0).view())
+
+            # 그 뒤에 오는 "지금 새로고침", "종료", "테마 > 다크" 의 tag -> callback 매핑이 정확한지 확인
+            refresh_item = nsmenu.itemWithTitle_("지금 새로고침")
+            quit_item = nsmenu.itemWithTitle_("종료")
+            dark_item = nsmenu.itemWithTitle_("테마").submenu().itemWithTitle_("다크")
+
+            icon._custom_delegate.activateMenuItem_(refresh_item)
+            icon._custom_delegate.activateMenuItem_(dark_item)
+            icon._custom_delegate.activateMenuItem_(quit_item)
+            self.assertEqual(called, ["refresh", "dark", "quit"])
+        finally:
+            AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(icon._status_item)
 
 
 if __name__ == "__main__":

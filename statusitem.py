@@ -1,7 +1,9 @@
-"""statusitem.py - pystray 의 macOS 상태 아이템을 가로로 긴 필 아이콘과 더블클릭에 맞게 고친 것."""
+"""statusitem.py - pystray 의 macOS 상태 아이템을 가로로 긴 필 아이콘, 더블클릭,
+그리고 클릭해도 닫히지 않는 복수 선택 체크박스 서브메뉴에 맞게 확장한다."""
 from __future__ import annotations
 
 import io
+from typing import Callable, Sequence
 
 import AppKit
 import Foundation
@@ -9,6 +11,165 @@ import objc
 import pystray
 
 from pill import SCALE
+
+CHECKBOX_ROW_WIDTH = 152.0
+CHECKBOX_ROW_HEIGHT = 26.0
+
+
+class CheckboxMenuRowView(AppKit.NSView):
+    """NSMenuItem 안에 들어가 클릭해도 메뉴를 닫지 않는 네이티브 체크박스 행."""
+
+    def initWithFrame_title_checked_enabled_tag_target_action_(
+        self, frame, title, checked, enabled, tag, target, action
+    ):
+        self = objc.super(CheckboxMenuRowView, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self._hovered = False
+        self._tracking_area = None
+
+        btn = AppKit.NSButton.alloc().initWithFrame_(
+            AppKit.NSMakeRect(12.0, 3.0, frame.size.width - 24.0, frame.size.height - 6.0)
+        )
+        btn.setButtonType_(AppKit.NSButtonTypeSwitch)
+        btn.setTitle_(title)
+        btn.setFont_(AppKit.NSFont.menuFontOfSize_(13.0))
+        btn.setState_(
+            AppKit.NSControlStateValueOn if checked else AppKit.NSControlStateValueOff
+        )
+        btn.setEnabled_(bool(enabled))
+        btn.setTag_(int(tag))
+        btn.setTarget_(target)
+        btn.setAction_(action)
+        self.addSubview_(btn)
+        self._button = btn
+        return self
+
+    @objc.python_method
+    def button(self):
+        return self._button
+
+    def updateTrackingAreas(self):
+        objc.super(CheckboxMenuRowView, self).updateTrackingAreas()
+        if self._tracking_area is not None:
+            self.removeTrackingArea_(self._tracking_area)
+        opts = (
+            AppKit.NSTrackingMouseEnteredAndExited
+            | AppKit.NSTrackingActiveAlways
+            | AppKit.NSTrackingInVisibleRect
+        )
+        self._tracking_area = AppKit.NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+            self.bounds(), opts, self, None
+        )
+        self.addTrackingArea_(self._tracking_area)
+
+    def viewWillMoveToWindow_(self, new_window):
+        objc.super(CheckboxMenuRowView, self).viewWillMoveToWindow_(new_window)
+        if new_window is None and self._hovered:
+            self._hovered = False
+            self.setNeedsDisplay_(True)
+
+    def mouseEntered_(self, event):
+        self._hovered = True
+        self.setNeedsDisplay_(True)
+
+    def mouseExited_(self, event):
+        self._hovered = False
+        self.setNeedsDisplay_(True)
+
+    def mouseDown_(self, event):
+        # 행 좌우 여백이나 마지막 1개(비활성) 행을 눌러도 NSMenu 로 이벤트가
+        # 전파되어 메뉴가 닫히지 않도록 직접 이벤트를 소비한다.
+        if self._button is not None and self._button.isEnabled():
+            self._button.performClick_(None)
+
+    def drawRect_(self, dirty_rect):
+        if self._hovered:
+            rect = AppKit.NSInsetRect(self.bounds(), 6.0, 1.0)
+            path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                rect, 5.0, 5.0
+            )
+            AppKit.NSColor.labelColor().colorWithAlphaComponent_(0.10).setFill()
+            path.fill()
+
+
+class CheckboxSubmenuController(Foundation.NSObject):
+    """모델 복수 선택 체크박스 서브메뉴의 상태와 최소 1개 선택 제약을 관리한다."""
+
+    def initWithOptions_selected_onToggle_(self, options, selected, on_toggle):
+        self = objc.super(CheckboxSubmenuController, self).init()
+        if self is None:
+            return None
+        self._options = list(options)
+        self._keys = [key for key, _ in self._options]
+        self._on_toggle = on_toggle
+        self._buttons = {}
+        self._rows = []
+        self._menu = self._build_submenu(list(selected))
+        return self
+
+    @objc.python_method
+    def menu(self):
+        return self._menu
+
+    @objc.python_method
+    def _build_submenu(self, selected: list[str]):
+        submenu = AppKit.NSMenu.alloc().initWithTitle_("")
+        submenu.setAutoenablesItems_(False)
+        for idx, (key, label) in enumerate(self._options):
+            checked = key in selected
+            enabled = not (checked and len(selected) <= 1)
+            row = CheckboxMenuRowView.alloc().initWithFrame_title_checked_enabled_tag_target_action_(
+                AppKit.NSMakeRect(0.0, 0.0, CHECKBOX_ROW_WIDTH, CHECKBOX_ROW_HEIGHT),
+                label,
+                checked,
+                enabled,
+                idx,
+                self,
+                b"onToggleCheckbox:",
+            )
+            item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                label, None, ""
+            )
+            item.setView_(row)
+            submenu.addItem_(item)
+            self._rows.append(row)
+            self._buttons[key] = row.button()
+        return submenu
+
+    @objc.python_method
+    def sync_selected(self, selected: Sequence[str]):
+        selected_set = set(selected)
+        only_one = len(selected_set) <= 1
+        for key, btn in self._buttons.items():
+            checked = key in selected_set
+            btn.setState_(
+                AppKit.NSControlStateValueOn if checked else AppKit.NSControlStateValueOff
+            )
+            btn.setEnabled_(not (checked and only_one))
+
+    @objc.typedSelector(b"v@:@")
+    def onToggleCheckbox_(self, sender):
+        idx = int(sender.tag())
+        if not (0 <= idx < len(self._keys)):
+            return
+        key = self._keys[idx]
+        checked = int(sender.state()) == AppKit.NSControlStateValueOn
+        new_selected = self._on_toggle(key, checked)
+        if new_selected is not None:
+            self.sync_selected(new_selected)
+
+
+def build_checkbox_submenu(
+    options: Sequence[tuple[str, str]],
+    selected: Sequence[str],
+    on_toggle: Callable[[str, bool], Sequence[str] | None],
+):
+    """클릭해도 메뉴가 닫히지 않는 체크박스 서브메뉴와 컨트롤러(수명 유지용)를 반환한다."""
+    ctrl = CheckboxSubmenuController.alloc().initWithOptions_selected_onToggle_(
+        options, selected, on_toggle
+    )
+    return ctrl.menu(), ctrl
 
 
 class WideIconDelegate(Foundation.NSObject):
@@ -39,7 +200,7 @@ class WideIconDelegate(Foundation.NSObject):
 
         count = event.clickCount()
         if count == 2:
-            # 더블클릭 발생: 대기 중인 메뉴 팝업 취소하고 모델 전환 실행
+            # 더블클릭 발생: 대기 중인 메뉴 팝업 취소하고 더블클릭 핸들러 실행
             AppKit.NSObject.cancelPreviousPerformRequestsWithTarget_selector_object_(
                 self, b"showMenuDelayed:", None)
             if hasattr(self.icon, "on_double_click") and self.icon.on_double_click:
@@ -52,7 +213,7 @@ class WideIconDelegate(Foundation.NSObject):
     @objc.namedSelector(b"activateMenuItem:")
     def activateMenuItem_(self, sender):
         if hasattr(self.icon, "_menu_handle") and self.icon._menu_handle:
-            nsmenu, callbacks = self.icon._menu_handle
+            nsmenu, callbacks = self.icon._menu_handle[:2]
             idx = sender.tag()
             if 0 <= idx < len(callbacks):
                 callbacks[idx](self.icon)
@@ -61,11 +222,14 @@ class WideIconDelegate(Foundation.NSObject):
 class WideIcon(pystray.Icon):
     """pystray 의 macOS 백엔드는 아이콘을 메뉴바 두께에 맞춰 정사각형으로
     강제 리사이즈한다(_darwin.Icon._assert_image). 우리 필 아이콘은 가로가
-    긴 형태라 그 로직을 우회해 원본 비율 그대로 표시하며, 더블클릭 모델 전환을 지원한다."""
+    긴 형태라 그 로직을 우회해 원본 비율 그대로 표시하며, 더블클릭과
+    커스텀 체크박스 서브메뉴를 지원한다."""
 
-    def __init__(self, *args, on_double_click=None, **kwargs):
+    def __init__(self, *args, on_double_click=None, custom_submenus=None, **kwargs):
         super(WideIcon, self).__init__(*args, **kwargs)
         self.on_double_click = on_double_click
+        self._custom_submenus = dict(custom_submenus or {})
+        self._building_retainers = []
         self._nsmenu = None
 
         self._custom_delegate = WideIconDelegate.alloc().init()
@@ -89,11 +253,30 @@ class WideIcon(pystray.Icon):
 
     def _build_menu(self):
         callbacks = []
-        nsmenu = self._create_menu(self.menu, callbacks)
+        retainers = []
+        self._building_retainers = retainers
+        try:
+            nsmenu = self._create_menu(self.menu, callbacks)
+        finally:
+            self._building_retainers = []
         self._nsmenu = nsmenu
-        self._menu_handle = (nsmenu, callbacks) if nsmenu else None
+        self._menu_handle = (nsmenu, callbacks, retainers) if nsmenu else None
 
     def _create_menu_item(self, descriptor, callbacks):
+        if (
+            descriptor is not pystray.Menu.SEPARATOR
+            and descriptor.submenu
+            and descriptor.text in self._custom_submenus
+        ):
+            menu_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                descriptor.text, None, ""
+            )
+            submenu, retainer = self._custom_submenus[descriptor.text]()
+            menu_item.setSubmenu_(submenu)
+            menu_item.setEnabled_(True)
+            self._building_retainers.append(retainer)
+            return menu_item
+
         item = super(WideIcon, self)._create_menu_item(descriptor, callbacks)
         if item:
             item.setTarget_(self._custom_delegate)

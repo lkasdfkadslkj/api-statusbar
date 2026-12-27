@@ -9,40 +9,41 @@ pystray 가 pyobjc(AppKit)를 통해 NSStatusItem 을 그린다.
 """
 from __future__ import annotations
 
-import math
 import logging
+import math
 import subprocess
 import threading
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 
 import objc
 import pystray
 
-import config
 import codex_api
+import config
 import desktop_cache
 import gemini_api
 import gemini_cache
 import models
 import settings_window
 import usage_api as api
-from pill import fmt_pct, render_pill
-from statusitem import WideIcon
+from pill import fmt_pct, render_pill, render_pills
+from statusitem import WideIcon, build_checkbox_submenu
 
 SERVICES = ("claude", "gemini", "codex")
 SERVICE_NAMES = {"claude": "Claude", "gemini": "Gemini", "codex": "Codex"}
 _fetch_guard = threading.Lock()
 _fetch_context = threading.local()
 
-_state: dict = {"status": None}   # models.Status (서비스별 하위 클래스)
+_state: dict = {"status": None}   # 대표 서비스(models.Status, 하위 호환)
 _lock = threading.Lock()
 _stop = threading.Event()
 _wake = threading.Event()
 
-# 서비스별 최신 상태 및 샘플 시각 독립 보관 (모델 전환 시 과거 캐시로 되돌아가는 현상 방지)
+# 서비스별 최신 성공 상태, 화면 표시 상태(오류 포함), 샘플 시각 독립 보관
 _service_status: dict[str, Any] = {service: None for service in SERVICES}
+_service_display_status: dict[str, Any] = {service: None for service in SERVICES}
 _service_sample_ts: dict[str, float] = {service: 0.0 for service in SERVICES}
 
 # 데스크톱 캐시 우선, 오래됐을 때만 API 폴백.
@@ -59,6 +60,7 @@ _gemini_backoff = 10.0
 _gemini_error: str | None = None
 _gemini_error_ts = 0.0
 _STATUS_TYPES = {"claude": api.Status, "gemini": gemini_api.Status, "codex": codex_api.Status}
+
 
 def _objc_pool():
     """백그라운드 스레드에서 AppKit/Core Graphics 를 쓰는 작업을 감싸는 autorelease pool.
@@ -77,9 +79,21 @@ def _theme_mode() -> str:
 
 
 def _current_service() -> str:
-    """설정(config['service']): 'claude' | 'gemini' | 'codex'."""
+    """설정(config['service']): 대표 서비스('claude' | 'gemini' | 'codex')."""
     svc = config.load().get("service", "claude")
     return svc if svc in SERVICES else "claude"
+
+
+def _selected_services() -> list[str]:
+    """메뉴바에 표시할 선택된 서비스 목록(고정 순서: Claude -> Gemini -> Codex, 최소 1개)."""
+    cfg = config.load()
+    current = _current_service()
+    raw = cfg.get("services")
+    if isinstance(raw, (list, tuple)):
+        picked = [s for s in SERVICES if s in raw]
+        if picked and current in picked:
+            return picked
+    return [current]
 
 
 def _display_mode() -> str:
@@ -89,7 +103,7 @@ def _display_mode() -> str:
 
 
 def _accept(status, sample_ts: float | None, service=None):
-    """sample_ts 가 현재 서비스의 마지막 샘플보다 새 것일 때만 통과시킨다."""
+    """sample_ts 가 해당 서비스의 마지막 샘플보다 새 것일 때만 통과시킨다."""
     if status is None or sample_ts is None:
         return None
     service = service or getattr(_fetch_context, "service", None) or _current_service()
@@ -103,10 +117,10 @@ def _accept(status, sample_ts: float | None, service=None):
     return status
 
 
-def _fetch_status():
-    """선택된 서비스(Claude / Gemini / Codex)에 맞춰 사용량 상태 조회.
+def _fetch_status(service: str | None = None):
+    """지정된 서비스(Claude / Gemini / Codex)의 사용량 상태 조회.
     refresh() 가 시작할 때 정한 서비스를 끝까지 쓴다(도중에 설정이 바뀌어도 섞이지 않게)."""
-    service = getattr(_fetch_context, "service", None) or _current_service()
+    service = service or getattr(_fetch_context, "service", None) or _current_service()
     if service == "codex":
         return _accept(codex_api.get_status(), time.time(), "codex")
     if service == "gemini":
@@ -208,54 +222,98 @@ def _fetch_claude(force=False):
     return previous if previous is not None else s
 
 
-def _apply_status(icon: pystray.Icon | None, s) -> None:
-    service = _current_service()
-    if getattr(_fetch_context, "service", service) != service:
-        return
-    expected_type = _STATUS_TYPES.get(service)
-    if s is not None and expected_type is not None and not isinstance(s, expected_type):
-        return
+def _get_service_status(service: str):
+    """툴팁/드롭다운 메뉴에 표시할 해당 서비스의 최신 상태(성공 또는 오류)."""
+    expected = _STATUS_TYPES.get(service)
     with _lock:
-        prev_s = _service_status.get(service)
-        # 실패(not s.ok) 시 이전의 유효한(ok) 상태가 이미 있다면 화면을 비우지 않고 수치 유지
-        if (s is None or not s.ok) and (prev_s is not None and prev_s.ok):
-            icon_status = prev_s
-            _state["status"] = s if s is not None else prev_s
-        else:
-            icon_status = s
-            _state["status"] = s
-            if s and s.ok:
-                _service_status[service] = s
+        if service == _current_service() and _state["status"] is not None:
+            st = _state["status"]
+            if expected is None or isinstance(st, expected):
+                return st
+        st = _service_display_status.get(service)
+        if st is not None and (expected is None or isinstance(st, expected)):
+            return st
+        return _service_status.get(service)
 
+
+def _get_icon_status(service: str):
+    """메뉴바 필 아이콘에 표시할 유효(ok) 상태. 실패 시 직전 성공 수치를 유지한다."""
+    expected = _STATUS_TYPES.get(service)
+    with _lock:
+        prev_ok = _service_status.get(service)
+        if prev_ok is not None and prev_ok.ok:
+            return prev_ok
+        st = _service_display_status.get(service)
+        if st is not None and st.ok and (expected is None or isinstance(st, expected)):
+            return st
+        if service == _current_service() and _state["status"] is not None:
+            st = _state["status"]
+            if st.ok and (expected is None or isinstance(st, expected)):
+                return st
+        return None
+
+
+def _render_icon(icon: pystray.Icon | None) -> None:
     if icon is None:
         return
+    services = _selected_services()
     mode = _theme_mode()
     disp = _display_mode()
-    if icon_status and icon_status.ok:
-        pcts = (icon_status.session.percent, icon_status.weekly.percent)
-    else:
-        pcts = (None, None)
+    items = []
+    for svc in services:
+        st = _get_icon_status(svc)
+        if st and st.ok:
+            items.append((svc, st.session.percent, st.weekly.percent))
+        else:
+            items.append((svc, None, None))
     # 표시할 값이 그대로면 아이콘을 다시 그리지 않는다(20초마다 비트맵·NSImage 를
-    # 새로 만들 이유가 없다). render_pill 은 이 인자들만으로 결과가 정해진다.
-    pill_key = (*pcts, mode, service, disp)
+    # 새로 만들 이유가 없다). render_pills 는 이 인자들만으로 결과가 정해진다.
+    pill_key = (tuple(items), mode, disp)
     if getattr(icon, "_pill_key", None) != pill_key:
-        icon.icon = render_pill(*pcts, mode, service, disp)
+        icon.icon = render_pills(items, mode, disp)
         icon._pill_key = pill_key
     icon.title = _tooltip()
     icon.update_menu()
-    logging.info("%s | %s", SERVICE_NAMES[service], icon.title.replace("\n", " | "))
+
+
+def _apply_status(icon: pystray.Icon | None, s, service: str | None = None) -> None:
+    active_services = _selected_services()
+    svc = service or getattr(_fetch_context, "service", None) or _current_service()
+    if svc not in active_services:
+        return
+    expected_type = _STATUS_TYPES.get(svc)
+    if s is not None and expected_type is not None and not isinstance(s, expected_type):
+        return
+    with _lock:
+        prev_s = _service_status.get(svc)
+        # 실패(not s.ok) 시 이전의 유효한(ok) 상태가 이미 있다면 화면을 비우지 않고 수치 유지
+        if (s is None or not s.ok) and (prev_s is not None and prev_s.ok):
+            display_s = s if s is not None else prev_s
+        else:
+            display_s = s
+            if s and s.ok:
+                _service_status[svc] = s
+        _service_display_status[svc] = display_s
+        if svc == _current_service():
+            _state["status"] = display_s
+
+    if icon is None:
+        return
+    _render_icon(icon)
+    logging.info("%s | %s", SERVICE_NAMES[svc], icon.title.replace("\n", " | "))
 
 
 def refresh(icon: pystray.Icon | None = None):
     with _fetch_guard:
-        service = _current_service()
-        _fetch_context.service = service
-        try:
-            s = _fetch_status()
-            if s is not None and service == _current_service():
-                _apply_status(icon, s)
-        finally:
-            del _fetch_context.service
+        for service in list(_selected_services()):
+            _fetch_context.service = service
+            try:
+                s = _fetch_status(service)
+                if s is not None and service in _selected_services():
+                    _apply_status(icon, s, service)
+            finally:
+                if hasattr(_fetch_context, "service"):
+                    del _fetch_context.service
 
 
 def _reset_text(limit: models.Limit, service: str) -> str | None:
@@ -284,58 +342,7 @@ def _format_retry_wait(remaining: float) -> str:
     return f"{math.ceil(remaining)}초 후 재시도"
 
 
-def _tooltip() -> str:
-    with _lock:
-        s = _state["status"]
-    service = _current_service()
-    name = SERVICE_NAMES[service]
-    if s is None:
-        return f"{name} 사용량 (로딩중…)"
-    if not s.ok:
-        if service in ("claude", "gemini"):
-            return f"{name} 사용량\n오류: {s.error}\n{_mi_update(None)}"
-        return f"{name} 사용량\n오류: {s.error}"
-
-    if service == "gemini":
-        rs = _reset_text(s.session, s.SERVICE)
-        rw = _reset_text(s.weekly, s.SERVICE)
-        r5 = f" (리셋: {rs})" if rs else ""
-        r7 = f" (리셋: {rw})" if rw else ""
-        return (
-            f"{name} 사용량\n"
-            f"5시간:  {fmt_pct(s.session.percent)}{r5}\n"
-            f"주간:   {fmt_pct(s.weekly.percent)}{r7}\n"
-            f"Gemini 플랜: {s.plan or '확인 불가'}\n"
-            f"{_mi_update(None)}"
-        )
-
-    if service == "codex":
-        rs = _reset_text(s.session, s.SERVICE)
-        rw = _reset_text(s.weekly, s.SERVICE)
-        r5 = f" (리셋: {rs})" if rs else ""
-        rw = f" (리셋: {rw})" if rw else ""
-        return (
-            f"{name} 사용량\n"
-            f"5시간:  {fmt_pct(s.session.percent)}{r5}\n"
-            f"주간:   {fmt_pct(s.weekly.percent)}{rw}"
-        )
-
-    rs = _reset_text(s.session, s.SERVICE)
-    rw = _reset_text(s.weekly, s.SERVICE)
-    r5 = f" (리셋: {rs})" if rs else ""
-    r7 = f" (리셋: {rw})" if rw else ""
-    return (
-        "Claude 사용량\n"
-        f"5시간:  {fmt_pct(s.session.percent)}{r5}\n"
-        f"주간:   {fmt_pct(s.weekly.percent)}{r7}\n"
-        f"Claude 플랜: {s.plan or '확인 불가'}\n"
-        f"{_mi_update(None)}"
-    )
-
-
-# ---- 메뉴 (동적 텍스트) ----
-def _mi_update(_):
-    service = _current_service()
+def _update_text(service: str) -> str:
     if service == "gemini":
         ts = _service_sample_ts.get("gemini", 0.0)
         stale_after = gemini_cache.STALE_AFTER
@@ -362,9 +369,61 @@ def _mi_update(_):
     return text
 
 
-def _mi_session(_):
-    with _lock:
-        s = _state["status"]
+def _tooltip_for(service: str) -> str:
+    s = _get_service_status(service)
+    name = SERVICE_NAMES[service]
+    if s is None:
+        return f"{name} 사용량 (로딩중…)"
+    if not s.ok:
+        if service in ("claude", "gemini"):
+            return f"{name} 사용량\n오류: {s.error}\n{_update_text(service)}"
+        return f"{name} 사용량\n오류: {s.error}"
+
+    if service == "gemini":
+        rs = _reset_text(s.session, s.SERVICE)
+        rw = _reset_text(s.weekly, s.SERVICE)
+        r5 = f" (리셋: {rs})" if rs else ""
+        r7 = f" (리셋: {rw})" if rw else ""
+        return (
+            f"{name} 사용량\n"
+            f"5시간:  {fmt_pct(s.session.percent)}{r5}\n"
+            f"주간:   {fmt_pct(s.weekly.percent)}{r7}\n"
+            f"Gemini 플랜: {s.plan or '확인 불가'}\n"
+            f"{_update_text(service)}"
+        )
+
+    if service == "codex":
+        rs = _reset_text(s.session, s.SERVICE)
+        rw = _reset_text(s.weekly, s.SERVICE)
+        r5 = f" (리셋: {rs})" if rs else ""
+        r7 = f" (리셋: {rw})" if rw else ""
+        return (
+            f"{name} 사용량\n"
+            f"5시간:  {fmt_pct(s.session.percent)}{r5}\n"
+            f"주간:   {fmt_pct(s.weekly.percent)}{r7}"
+        )
+
+    rs = _reset_text(s.session, s.SERVICE)
+    rw = _reset_text(s.weekly, s.SERVICE)
+    r5 = f" (리셋: {rs})" if rs else ""
+    r7 = f" (리셋: {rw})" if rw else ""
+    return (
+        "Claude 사용량\n"
+        f"5시간:  {fmt_pct(s.session.percent)}{r5}\n"
+        f"주간:   {fmt_pct(s.weekly.percent)}{r7}\n"
+        f"Claude 플랜: {s.plan or '확인 불가'}\n"
+        f"{_update_text(service)}"
+    )
+
+
+def _tooltip() -> str:
+    services = _selected_services()
+    return "\n\n".join(_tooltip_for(svc) for svc in services)
+
+
+# ---- 메뉴 (동적 텍스트) ----
+def _session_text(service: str) -> str:
+    s = _get_service_status(service)
     if not s or not s.ok:
         return "5시간: -"
     rs = _reset_text(s.session, s.SERVICE)
@@ -372,9 +431,8 @@ def _mi_session(_):
     return f"5시간 제한: {fmt_pct(s.session.percent)}{r}"
 
 
-def _mi_weekly(_):
-    with _lock:
-        s = _state["status"]
+def _weekly_text(service: str) -> str:
+    s = _get_service_status(service)
     if not s or not s.ok:
         return "주간: -"
     rw = _reset_text(s.weekly, s.SERVICE)
@@ -382,10 +440,8 @@ def _mi_weekly(_):
     return f"주간·전체: {fmt_pct(s.weekly.percent)}{r}"
 
 
-def _mi_plan(_):
-    with _lock:
-        s = _state["status"]
-    service = _current_service()
+def _plan_text(service: str) -> str:
+    s = _get_service_status(service)
     if service == "codex":
         return f"ChatGPT 플랜: {s.plan.title() or '확인 불가'}" if s and s.ok else "Codex · 로그인 상태 확인"
     if service == "gemini":
@@ -395,14 +451,38 @@ def _mi_plan(_):
     return f"Claude 플랜: {s.plan or '확인 불가'}"
 
 
+def _header_text(service: str) -> str:
+    """복수 선택 시 드롭다운 메뉴의 모델별 섹션 제목."""
+    s = _get_service_status(service)
+    name = SERVICE_NAMES[service]
+    if s and s.ok and s.plan:
+        plan = s.plan.title() if service == "codex" else s.plan
+        return f"{name} · {plan}"
+    return name
+
+
+def _mi_update(_):
+    return _update_text(_current_service())
+
+
+def _mi_session(_):
+    return _session_text(_current_service())
+
+
+def _mi_weekly(_):
+    return _weekly_text(_current_service())
+
+
+def _mi_plan(_):
+    return _plan_text(_current_service())
+
+
 def _open_config(icon, item):
     subprocess.Popen(["open", str(config.ensure_file())])
 
 
 def _on_settings_saved(icon: pystray.Icon | None):
-    with _lock:
-        status = _state["status"]
-    _apply_status(icon, status)
+    _render_icon(icon)
     _wake.set()
 
 
@@ -416,74 +496,127 @@ def _open_settings(icon, item):
 MANUAL_FRESH_AFTER = 120  # 수동 새로고침에서 "캐시가 신선하다"고 볼 기준(초)
 
 
-def _refresh_now_impl(icon):
+def _refresh_now_impl(icon, services: Sequence[str] | None = None):
     """수동 새로고침."""
-    service = _current_service()
-    if service == "codex":
-        s = codex_api.get_status(force=True)
-        _accept(s, time.time(), "codex")
-        if _current_service() == "codex":
-            _apply_status(icon, s)
-        return
-    if service == "gemini":
-        _apply_status(icon, _fetch_gemini(force=True))
-        return
-
-    _apply_status(icon, _fetch_claude(force=True))
-
-
-def _refresh_now(icon):
-    with _fetch_guard, _objc_pool():
-        _fetch_context.service = _current_service()
+    targets = list(services) if services is not None else list(_selected_services())
+    for service in targets:
+        _fetch_context.service = service
         try:
-            _refresh_now_impl(icon)
+            if service == "codex":
+                s = codex_api.get_status(force=True)
+                _accept(s, time.time(), "codex")
+                if "codex" in _selected_services():
+                    _apply_status(icon, s, "codex")
+            elif service == "gemini":
+                _apply_status(icon, _fetch_gemini(force=True), "gemini")
+            else:
+                _apply_status(icon, _fetch_claude(force=True), "claude")
         finally:
-            del _fetch_context.service
+            if hasattr(_fetch_context, "service"):
+                del _fetch_context.service
+
+
+def _refresh_now(icon, services: Sequence[str] | None = None):
+    with _fetch_guard, _objc_pool():
+        _refresh_now_impl(icon, services)
 
 
 def _do_refresh(icon, item):
     threading.Thread(target=_refresh_now, args=(icon,), daemon=True).start()
 
 
+def _prime_service_cache(service: str) -> None:
+    """메모리에 값이 없을 때 로컬 디스크 캐시에서 즉시 초기값을 읽어온다."""
+    with _lock:
+        mem_s = _service_status.get(service)
+    if mem_s is not None and mem_s.ok:
+        with _lock:
+            if _service_display_status.get(service) is None:
+                _service_display_status[service] = mem_s
+            if service == _current_service():
+                _state["status"] = mem_s
+        return
+
+    cached = None
+    if service == "gemini":
+        cached = gemini_cache.load_cache()
+    elif service == "claude":
+        cached = desktop_cache.read_latest()
+
+    if cached is not None:
+        with _lock:
+            _service_sample_ts[service] = time.time() - cached[1]
+            _service_status[service] = cached[0]
+            _service_display_status[service] = cached[0]
+            if service == _current_service():
+                _state["status"] = cached[0]
+    else:
+        with _lock:
+            if service == _current_service():
+                _state["status"] = _service_display_status.get(service)
+
+
+def _set_service_enabled(name: str, enabled: bool, icon: pystray.Icon | None = None) -> list[str]:
+    """복수 선택 체크박스 토글: 선택 상태를 갱신하고 최소 1개 선택을 보장한다."""
+    cfg = config.load()
+    selected = list(_selected_services())
+    if enabled:
+        if name not in selected:
+            selected.append(name)
+    else:
+        if name in selected and len(selected) > 1:
+            selected.remove(name)
+        else:
+            return selected
+
+    ordered = [s for s in SERVICES if s in selected]
+    cfg["services"] = ordered
+    cfg["service"] = ordered[0]
+    config.save(cfg)
+
+    with _lock:
+        primary = ordered[0]
+        _state["status"] = _service_display_status.get(primary) or _service_status.get(primary)
+
+    if enabled:
+        if name == "gemini":
+            global _gemini_retry_until, _gemini_backoff
+            _gemini_retry_until = 0.0
+            _gemini_backoff = 10.0
+        _prime_service_cache(name)
+
+    _render_icon(icon)
+
+    if enabled and icon is not None:
+        threading.Thread(target=_refresh_now, args=(icon, [name]), daemon=True).start()
+    return ordered
+
+
 def _set_service(name: str):
     def handler(icon, item):
         cfg = config.load()
         cfg["service"] = name
+        cfg["services"] = [name]
         config.save(cfg)
         global _gemini_retry_until, _gemini_backoff
         _gemini_retry_until = 0.0
         _gemini_backoff = 10.0
-        # 1순위: 메모리에 이미 보관 중인 해당 서비스의 최신 상태가 있으면 즉시 렌더링 (과거 캐시 점프 완전 방지)
-        with _lock:
-            mem_s = _service_status.get(name)
-        if mem_s is not None and mem_s.ok:
-            _apply_status(icon, mem_s)
-        else:
-            # 2순위: 최초 실행 등 메모리에 없으면 디스크 캐시 읽기
-            _apply_status(icon, None)
-            if name == "gemini":
-                cached = gemini_cache.load_cache()
-                if cached is not None:
-                    with _lock:
-                        _service_sample_ts["gemini"] = time.time() - cached[1]
-                        _service_status["gemini"] = cached[0]
-                    _apply_status(icon, cached[0])
-            elif name == "claude":
-                cached = desktop_cache.read_latest()
-                if cached is not None:
-                    with _lock:
-                        _service_sample_ts["claude"] = time.time() - cached[1]
-                        _service_status["claude"] = cached[0]
-                    _apply_status(icon, cached[0])
-        icon.update_menu()
+        _prime_service_cache(name)
+        _render_icon(icon)
         # 백그라운드 스레드에서 실시간 최신값 조회 (UI 프리징 완전 방지)
-        threading.Thread(target=_refresh_now, args=(icon,), daemon=True).start()
+        threading.Thread(target=_refresh_now, args=(icon, [name]), daemon=True).start()
+    return handler
+
+
+def _toggle_service_handler(name: str):
+    def handler(icon, item):
+        _set_service_enabled(name, name not in _selected_services(), icon)
     return handler
 
 
 def _service_checked(name: str):
     def checked(item):
-        return config.load().get("service", "claude") == name
+        return name in _selected_services()
     return checked
 
 
@@ -492,10 +625,7 @@ def _set_theme(name: str):
         cfg = config.load()
         cfg["theme"] = name
         config.save(cfg)
-        with _lock:
-            status = _state["status"]
-        _apply_status(icon, status)  # 네트워크 조회 없이 테마 즉시 반영
-        icon.update_menu()     # 체크 표시 즉시 반영
+        _render_icon(icon)     # 네트워크 조회 없이 테마 즉시 반영
     return handler
 
 
@@ -531,9 +661,46 @@ def _worker(icon: pystray.Icon):
 
 
 def _toggle_service(icon):
-    current = _current_service()
+    selected = _selected_services()
+    if len(selected) > 1:
+        # 복수 선택 상태에서는 더블클릭 시 선택 구성을 깨지 않고 새로고침을 수행한다.
+        _do_refresh(icon, None)
+        return
+    current = selected[0]
     next_svc = SERVICES[(SERVICES.index(current) + 1) % len(SERVICES)]
     _set_service(next_svc)(icon, None)
+
+
+def _build_menu_items(model_menu: pystray.Menu, theme_menu: pystray.Menu):
+    """현재 선택된 모델 수(단일/복수)에 맞춰 드롭다운 메뉴 항목을 구성한다."""
+    services = _selected_services()
+    items = []
+    if len(services) == 1:
+        svc = services[0]
+        items.append(pystray.MenuItem(_session_text(svc), None, enabled=True))
+        items.append(pystray.MenuItem(_weekly_text(svc), None, enabled=True))
+        items.append(pystray.MenuItem(_plan_text(svc), None, enabled=True))
+        if svc in ("claude", "gemini"):
+            items.append(pystray.MenuItem(_update_text(svc), None, enabled=True))
+    else:
+        for idx, svc in enumerate(services):
+            if idx > 0:
+                items.append(pystray.Menu.SEPARATOR)
+            items.append(pystray.MenuItem(_header_text(svc), None, enabled=True, default=True))
+            items.append(pystray.MenuItem(_session_text(svc), None, enabled=True))
+            items.append(pystray.MenuItem(_weekly_text(svc), None, enabled=True))
+            if svc in ("claude", "gemini"):
+                items.append(pystray.MenuItem(_update_text(svc), None, enabled=True))
+
+    items.extend([
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("모델 선택", model_menu),
+        pystray.MenuItem("테마", theme_menu),
+        pystray.MenuItem("지금 새로고침", _do_refresh),
+        pystray.MenuItem("설정…", _open_settings),
+        pystray.MenuItem("종료", _quit),
+    ])
+    return items
 
 
 def main():
@@ -546,14 +713,23 @@ def main():
     if args.service:
         cfg = config.load()
         cfg["service"] = args.service
+        cfg["services"] = [args.service]
         config.save(cfg)
+
+    for svc in _selected_services():
+        _prime_service_cache(svc)
+
+    # 폴백용 pystray 서브메뉴(실제 macOS 메뉴에서는 아래 custom_submenus 의
+    # 체크박스 서브메뉴가 사용되어 클릭해도 메뉴가 닫히지 않는다).
     model_menu = pystray.Menu(
-        pystray.MenuItem("Claude", _set_service("claude"),
-                         checked=_service_checked("claude"), radio=True),
-        pystray.MenuItem("Gemini", _set_service("gemini"),
-                         checked=_service_checked("gemini"), radio=True),
-        pystray.MenuItem("Codex", _set_service("codex"),
-                         checked=_service_checked("codex"), radio=True),
+        *(
+            pystray.MenuItem(
+                SERVICE_NAMES[svc],
+                _toggle_service_handler(svc),
+                checked=_service_checked(svc),
+            )
+            for svc in SERVICES
+        )
     )
     theme_menu = pystray.Menu(
         pystray.MenuItem("자동(시스템 설정 따름)", _set_theme("auto"),
@@ -563,29 +739,35 @@ def main():
         pystray.MenuItem("다크", _set_theme("dark"),
                          checked=_theme_checked("dark"), radio=True),
     )
-    menu = pystray.Menu(
-        # 순수 정보 표시용 줄이라 클릭 액션은 없지만(action=None → no-op),
-        # enabled=False 로 두면 macOS 가 비활성(회색) 스타일로 그려서 일부러
-        # enabled=True 로 흰 글씨를 유지한다.
-        pystray.MenuItem(_mi_session, None, enabled=True),
-        pystray.MenuItem(_mi_weekly, None, enabled=True),
-        pystray.MenuItem(_mi_plan, None, enabled=True),
-        pystray.MenuItem(_mi_update, None, enabled=True,
-                         visible=lambda item: _current_service() in ("claude", "gemini")),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("모델 선택", model_menu),
-        pystray.MenuItem("테마", theme_menu),
-        pystray.MenuItem("지금 새로고침", _do_refresh),
-        pystray.MenuItem("설정…", _open_settings),
-        pystray.MenuItem("종료", _quit),
-    )
+    menu = pystray.Menu(lambda: _build_menu_items(model_menu, theme_menu))
+
+    icon_holder: dict[str, WideIcon | None] = {"icon": None}
+
+    def _build_model_submenu():
+        options = [(svc, SERVICE_NAMES[svc]) for svc in SERVICES]
+        return build_checkbox_submenu(
+            options,
+            _selected_services(),
+            lambda svc, checked: _set_service_enabled(svc, checked, icon_holder["icon"]),
+        )
+
+    initial_items = []
+    for svc in _selected_services():
+        st = _get_icon_status(svc)
+        if st and st.ok:
+            initial_items.append((svc, st.session.percent, st.weekly.percent))
+        else:
+            initial_items.append((svc, None, None))
+
     icon = WideIcon(
         "api_statusbar",
-        icon=render_pill(None, None, _theme_mode(), _current_service(), _display_mode()),
-        title=f"{SERVICE_NAMES[_current_service()]} 사용량 (로딩중…)",
+        icon=render_pills(initial_items, _theme_mode(), _display_mode()),
+        title=_tooltip(),
         menu=menu,
         on_double_click=_toggle_service,
+        custom_submenus={"모델 선택": _build_model_submenu},
     )
+    icon_holder["icon"] = icon
     threading.Thread(target=_worker, args=(icon,), daemon=True).start()
     icon.run()
 

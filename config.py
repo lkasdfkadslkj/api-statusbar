@@ -34,7 +34,8 @@ CLAUDE_POLL_OPTIONS: tuple[tuple[int, str], ...] = (
 )
 
 DEFAULTS = {
-    "service": "claude",          # 사용 서비스/모델: claude | gemini | codex
+    "service": "claude",          # 대표(하위 호환) 서비스: claude | gemini | codex
+    "services": ["claude"],       # 메뉴바에 표시할 서비스 목록(고정 순서, 최소 1개)
     "menubar_display": "both",    # macOS 메뉴바 표시 항목: both(5h+주간) | session(5h만) | weekly(주간만)
     "desktop_cache_check": 20,    # 로컬 캐시 파일 확인 주기(초). 파일 읽기만 함, 공짜
     "poll_seconds": 900,          # Claude OAuth 폴백 조회 주기(초)=15분. 최소 600 보장
@@ -57,13 +58,30 @@ def _clamp_int(val, default: int, low: int, high: int) -> int:
     return max(low, min(high, int(round(val))))
 
 
+def normalize_services(raw_services, fallback_service: str = DEFAULTS["service"]) -> list[str]:
+    """선택된 서비스 목록을 고정 순서(Claude -> Gemini -> Codex)로 정규화하고 최소 1개를 보장한다."""
+    fallback = fallback_service if fallback_service in SERVICES else DEFAULTS["service"]
+    if isinstance(raw_services, (list, tuple)):
+        picked = [s for s in SERVICES if s in raw_services]
+        if picked:
+            return picked
+    return [fallback]
+
+
 def normalize(raw: dict | None) -> dict:
     """알 수 없는/타 플랫폼 키는 그대로 보존하면서 주요 설정값을 안전 범위로 정규화한다."""
     cfg = dict(DEFAULTS)
+    has_services = isinstance(raw, dict) and "services" in raw
     if isinstance(raw, dict):
         cfg.update(raw)
     if cfg.get("service") not in SERVICES:
         cfg["service"] = DEFAULTS["service"]
+    if has_services:
+        cfg["services"] = normalize_services(cfg.get("services"), cfg["service"])
+        if cfg["service"] not in cfg["services"]:
+            cfg["service"] = cfg["services"][0]
+    else:
+        cfg["services"] = [cfg["service"]]
     if cfg.get("theme") not in THEMES:
         cfg["theme"] = DEFAULTS["theme"]
     if cfg.get("menubar_display") not in MENUBAR_DISPLAY_MODES:
