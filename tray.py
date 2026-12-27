@@ -29,7 +29,7 @@ import models
 import settings_window
 import usage_api as api
 from pill import fmt_pct, render_pill, render_pills
-from statusitem import WideIcon, build_checkbox_submenu
+from statusitem import WideIcon, _run_on_main, build_checkbox_submenu
 
 SERVICES = ("claude", "gemini", "codex")
 SERVICE_NAMES = {"claude": "Claude", "gemini": "Gemini", "codex": "Codex"}
@@ -225,8 +225,9 @@ def _fetch_claude(force=False):
 def _get_service_status(service: str):
     """툴팁/드롭다운 메뉴에 표시할 해당 서비스의 최신 상태(성공 또는 오류)."""
     expected = _STATUS_TYPES.get(service)
+    current = _current_service()
     with _lock:
-        if service == _current_service() and _state["status"] is not None:
+        if service == current and _state["status"] is not None:
             st = _state["status"]
             if expected is None or isinstance(st, expected):
                 return st
@@ -239,6 +240,7 @@ def _get_service_status(service: str):
 def _get_icon_status(service: str):
     """메뉴바 필 아이콘에 표시할 유효(ok) 상태. 실패 시 직전 성공 수치를 유지한다."""
     expected = _STATUS_TYPES.get(service)
+    current = _current_service()
     with _lock:
         prev_ok = _service_status.get(service)
         if prev_ok is not None and prev_ok.ok:
@@ -246,7 +248,7 @@ def _get_icon_status(service: str):
         st = _service_display_status.get(service)
         if st is not None and st.ok and (expected is None or isinstance(st, expected)):
             return st
-        if service == _current_service() and _state["status"] is not None:
+        if service == current and _state["status"] is not None:
             st = _state["status"]
             if st.ok and (expected is None or isinstance(st, expected)):
                 return st
@@ -256,29 +258,34 @@ def _get_icon_status(service: str):
 def _render_icon(icon: pystray.Icon | None) -> None:
     if icon is None:
         return
-    services = _selected_services()
-    mode = _theme_mode()
-    disp = _display_mode()
-    items = []
-    for svc in services:
-        st = _get_icon_status(svc)
-        if st and st.ok:
-            items.append((svc, st.session.percent, st.weekly.percent))
-        else:
-            items.append((svc, None, None))
-    # 표시할 값이 그대로면 아이콘을 다시 그리지 않는다(20초마다 비트맵·NSImage 를
-    # 새로 만들 이유가 없다). render_pills 는 이 인자들만으로 결과가 정해진다.
-    pill_key = (tuple(items), mode, disp)
-    if getattr(icon, "_pill_key", None) != pill_key:
-        icon.icon = render_pills(items, mode, disp)
-        icon._pill_key = pill_key
-    icon.title = _tooltip()
-    icon.update_menu()
+
+    def _apply() -> None:
+        services = _selected_services()
+        mode = _theme_mode()
+        disp = _display_mode()
+        items = []
+        for svc in services:
+            st = _get_icon_status(svc)
+            if st and st.ok:
+                items.append((svc, st.session.percent, st.weekly.percent))
+            else:
+                items.append((svc, None, None))
+        # 표시할 값이 그대로면 아이콘을 다시 그리지 않는다(20초마다 비트맵·NSImage 를
+        # 새로 만들 이유가 없다). render_pills 는 이 인자들만으로 결과가 정해진다.
+        pill_key = (tuple(items), mode, disp)
+        if getattr(icon, "_pill_key", None) != pill_key:
+            icon.icon = render_pills(items, mode, disp)
+            icon._pill_key = pill_key
+        icon.title = _tooltip()
+        icon.update_menu()
+
+    _run_on_main(_apply)
 
 
 def _apply_status(icon: pystray.Icon | None, s, service: str | None = None) -> None:
     active_services = _selected_services()
-    svc = service or getattr(_fetch_context, "service", None) or _current_service()
+    current = _current_service()
+    svc = service or getattr(_fetch_context, "service", None) or current
     if svc not in active_services:
         return
     expected_type = _STATUS_TYPES.get(svc)
@@ -294,18 +301,20 @@ def _apply_status(icon: pystray.Icon | None, s, service: str | None = None) -> N
             if s and s.ok:
                 _service_status[svc] = s
         _service_display_status[svc] = display_s
-        if svc == _current_service():
+        if svc == current:
             _state["status"] = display_s
 
     if icon is None:
         return
     _render_icon(icon)
-    logging.info("%s | %s", SERVICE_NAMES[svc], icon.title.replace("\n", " | "))
+    logging.info("%s | %s", SERVICE_NAMES[svc], _tooltip().replace("\n", " | "))
 
 
 def refresh(icon: pystray.Icon | None = None):
     with _fetch_guard:
         for service in list(_selected_services()):
+            if service not in _selected_services():
+                continue
             _fetch_context.service = service
             try:
                 s = _fetch_status(service)
@@ -500,6 +509,8 @@ def _refresh_now_impl(icon, services: Sequence[str] | None = None):
     """수동 새로고침."""
     targets = list(services) if services is not None else list(_selected_services())
     for service in targets:
+        if service not in _selected_services():
+            continue
         _fetch_context.service = service
         try:
             if service == "codex":
@@ -527,13 +538,14 @@ def _do_refresh(icon, item):
 
 def _prime_service_cache(service: str) -> None:
     """메모리에 값이 없을 때 로컬 디스크 캐시에서 즉시 초기값을 읽어온다."""
+    current = _current_service()
     with _lock:
         mem_s = _service_status.get(service)
     if mem_s is not None and mem_s.ok:
         with _lock:
             if _service_display_status.get(service) is None:
                 _service_display_status[service] = mem_s
-            if service == _current_service():
+            if service == current:
                 _state["status"] = mem_s
         return
 
@@ -548,11 +560,11 @@ def _prime_service_cache(service: str) -> None:
             _service_sample_ts[service] = time.time() - cached[1]
             _service_status[service] = cached[0]
             _service_display_status[service] = cached[0]
-            if service == _current_service():
+            if service == current:
                 _state["status"] = cached[0]
     else:
         with _lock:
-            if service == _current_service():
+            if service == current:
                 _state["status"] = _service_display_status.get(service)
 
 
@@ -642,7 +654,8 @@ def _quit(icon, item):
 
 
 def _worker(icon: pystray.Icon):
-    icon.visible = True
+    with _objc_pool():
+        icon.visible = True
     # 앱을 막 켰을 때는 수동 새로고침과 동일한 기준으로 한 번 강제 확인한다.
     # passive 루프의 60분 기준(STALE_AFTER)을 그대로 쓰면, 직전에 수동
     # 새로고침으로 본 실시간 값(디스크에 저장 안 됨)은 재시작과 함께 사라지고
@@ -691,6 +704,11 @@ def _build_menu_items(model_menu: pystray.Menu, theme_menu: pystray.Menu):
             items.append(pystray.MenuItem(_weekly_text(svc), None, enabled=True))
             if svc in ("claude", "gemini"):
                 items.append(pystray.MenuItem(_update_text(svc), None, enabled=True))
+            elif svc == "codex":
+                st = _get_service_status("codex")
+                if not st or not st.ok:
+                    err_line = f"오류: {st.error}" if st and st.error else _plan_text("codex")
+                    items.append(pystray.MenuItem(err_line, None, enabled=True))
 
     items.extend([
         pystray.Menu.SEPARATOR,

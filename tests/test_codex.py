@@ -53,7 +53,10 @@ class UsageTests(unittest.TestCase):
         tray._fetch_context.service = 'codex'
         try:
             with patch.object(tray, '_current_service', return_value='gemini'), \
-                 patch.dict(tray._state, {'status': None}):
+                 patch.dict(tray._state, {'status': None}), \
+                 patch.dict(tray._service_status, {'claude': None, 'gemini': None, 'codex': None}), \
+                 patch.dict(tray._service_display_status, {'claude': None, 'gemini': None, 'codex': None}), \
+                 patch.dict(tray._service_sample_ts, {'claude': 0.0, 'gemini': 0.0, 'codex': 0.0}):
                 tray._apply_status(None, status)
                 self.assertIsNone(tray._state['status'])
                 tray._accept(status, 12345)

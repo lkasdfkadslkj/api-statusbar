@@ -402,6 +402,94 @@ class MultiSelectTests(unittest.TestCase):
         finally:
             AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(icon._status_item)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS AppKit 전용 테스트")
+    def test_wide_icon_dispatches_ui_updates_to_main_thread_from_worker(self):
+        import threading
+        import AppKit
+        import statusitem
+
+        AppKit.NSApplication.sharedApplication()
+        icon = statusitem.WideIcon(
+            "test_main_thread_dispatch",
+            icon=pill.render_pill(0, 0, "auto", "claude"),
+            title="initial",
+        )
+        try:
+            dispatched = []
+            errors = []
+
+            def fake_add_block(block):
+                dispatched.append(block)
+
+            fake_queue = MagicMock()
+            fake_queue.addOperationWithBlock_.side_effect = fake_add_block
+            fake_ns_op_queue = MagicMock()
+            fake_ns_op_queue.mainQueue.return_value = fake_queue
+
+            with patch.object(
+                statusitem.AppKit,
+                "NSOperationQueue",
+                fake_ns_op_queue,
+            ):
+                def worker():
+                    try:
+                        icon.title = "updated-from-worker"
+                        icon.update_menu()
+                        icon._show()
+                        icon._hide()
+                    except Exception as exc:
+                        errors.append(exc)
+
+                t = threading.Thread(target=worker)
+                t.start()
+                t.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            # 워커 스레드에서는 setToolTip_ 이 직접 실행되지 않아 아직 반영 전이어야 함
+            self.assertNotEqual(str(icon._status_item.button().toolTip() or ""), "updated-from-worker")
+            self.assertGreaterEqual(len(dispatched), 4)
+
+            # 워커가 큐잉한 블록 실행 전 메인 스레드에서 새 아이콘이 먼저 반영된 상황 시뮬레이션
+            newer_img = pill.render_pills([("claude", 10, 20), ("codex", 30, 40)], "dark", "both")
+            icon.icon = newer_img
+            newer_nsimage = icon._icon_image
+
+            # 뒤늦게 워커가 예약한 메인 큐 블록들이 실행되어도 최신 아이콘과 툴팁이 유지되어야 함
+            for block in dispatched:
+                self.assertIsNone(block())
+            self.assertEqual(str(icon._status_item.button().toolTip()), "updated-from-worker")
+            self.assertIs(icon._status_item.button().image(), newer_nsimage)
+        finally:
+            AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(icon._status_item)
+
+    def test_refresh_skips_deselected_service_and_codex_error_visible_in_multi_menu(self):
+        import codex_api
+        import pystray
+        import usage_api
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config.json"
+            cfg_file.write_text(json.dumps({"service": "claude", "services": ["claude"]}), encoding="utf-8")
+
+            with patch.object(config, "config_path", return_value=cfg_file), \
+                 patch.object(tray.codex_api, "get_status") as codex_get:
+                # 선택 해제된 codex 가 대상으로 넘어와도 즉시 스킵하고 프로세스를 띄우지 않아야 함
+                tray._refresh_now_impl(None, ["codex"])
+                codex_get.assert_not_called()
+
+            # 복수 선택 시 codex 오류 상태가 드롭다운 메뉴에도 노출되는지 확인
+            cfg_file.write_text(json.dumps({"service": "claude", "services": ["claude", "codex"]}), encoding="utf-8")
+            c_st = usage_api.Status(usage_api.Limit(10, "normal", None, True), usage_api.Limit(20, "normal", None, True), plan="Max")
+            x_err = codex_api.Status(codex_api.Limit(), codex_api.Limit(), ok=False, error="로그인 만료")
+            with patch.object(config, "config_path", return_value=cfg_file), \
+                 patch.object(tray, "_service_status", {"claude": c_st, "gemini": None, "codex": None}), \
+                 patch.object(tray, "_service_display_status", {"claude": c_st, "gemini": None, "codex": x_err}), \
+                 patch.object(tray, "_state", {"status": c_st}):
+                dummy = pystray.Menu()
+                items = tray._build_menu_items(dummy, dummy)
+                texts = [it.text for it in items if it is not pystray.Menu.SEPARATOR]
+                self.assertIn("오류: 로그인 만료", texts)
+
 
 if __name__ == "__main__":
     unittest.main()

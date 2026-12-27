@@ -22,6 +22,7 @@ class ClaudeRefreshTests(unittest.TestCase):
         patches = [
             patch.object(tray, "_current_service", return_value="claude"),
             patch.object(tray, "_service_status", {"claude": None}),
+            patch.object(tray, "_service_display_status", {"claude": None, "gemini": None, "codex": None}),
             patch.object(tray, "_service_sample_ts", {"claude": 0.0}),
             patch.object(tray, "_state", {"status": None}),
             patch.object(tray, "_last_fallback", 0.0),

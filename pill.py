@@ -99,9 +99,12 @@ def _render_text(txt: str, rgba, pt_size: float = 11) -> Image.Image:
         None, pw, ph, 8, 4, True, False, AppKit.NSDeviceRGBColorSpace, 0, 32)
     rep.setSize_((w, h))
     ctx = AppKit.NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep)
-    AppKit.NSGraphicsContext.setCurrentContext_(ctx)
-    s.drawAtPoint_((0, 0))
-    AppKit.NSGraphicsContext.setCurrentContext_(None)
+    AppKit.NSGraphicsContext.saveGraphicsState()
+    try:
+        AppKit.NSGraphicsContext.setCurrentContext_(ctx)
+        s.drawAtPoint_((0, 0))
+    finally:
+        AppKit.NSGraphicsContext.restoreGraphicsState()
     stride = rep.bytesPerRow()
     buf = bytes(rep.bitmapData())
     rows = [buf[y * stride: y * stride + pw * 4] for y in range(ph)]

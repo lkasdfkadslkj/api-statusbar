@@ -16,6 +16,16 @@ CHECKBOX_ROW_WIDTH = 152.0
 CHECKBOX_ROW_HEIGHT = 26.0
 
 
+def _run_on_main(fn: Callable[[], None]) -> None:
+    """AppKit 뷰·윈도우·툴팁 조작은 반드시 메인 스레드에서 실행한다."""
+    if Foundation.NSThread.isMainThread():
+        fn()
+    else:
+        def _op() -> None:
+            fn()
+        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(_op)
+
+
 class CheckboxMenuRowView(AppKit.NSView):
     """NSMenuItem 안에 들어가 클릭해도 메뉴를 닫지 않는 네이티브 체크박스 행."""
 
@@ -83,8 +93,11 @@ class CheckboxMenuRowView(AppKit.NSView):
         if self._button is not None and self._button.isEnabled():
             self._button.performClick_(None)
 
+    def mouseUp_(self, event):
+        pass
+
     def drawRect_(self, dirty_rect):
-        if self._hovered:
+        if self._hovered and self._button is not None and self._button.isEnabled():
             rect = AppKit.NSInsetRect(self.bounds(), 6.0, 1.0)
             path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
                 rect, 5.0, 5.0
@@ -242,6 +255,31 @@ class WideIcon(pystray.Icon):
             AppKit.NSEventMaskRightMouseDown
         )
 
+    def _update_title(self):
+        # NSToolTipManager 는 마우스가 아이콘 위에 있을 때 즉시 툴팁 NSWindow 를
+        # 갱신하므로 백그라운드 스레드에서 setToolTip_ 을 부르면 SIGTRAP 크래시가 난다.
+        def _apply():
+            button = self._status_item.button()
+            if button is not None:
+                button.setToolTip_(self.title)
+        _run_on_main(_apply)
+
+    def _show(self):
+        self._assert_image()
+        self._update_title()
+        def _apply():
+            button = self._status_item.button()
+            if button is not None:
+                button.setHidden_(False)
+        _run_on_main(_apply)
+
+    def _hide(self):
+        def _apply():
+            button = self._status_item.button()
+            if button is not None:
+                button.setHidden_(True)
+        _run_on_main(_apply)
+
     def _update_menu(self):
         # 20초마다 오는 갱신에서 NSMenu 를 통째로 다시 만들면, PyObjC 가
         # Objective-C 객체를 만들 때마다 조금씩 남기는 메모리가 쌓인다.
@@ -249,7 +287,9 @@ class WideIcon(pystray.Icon):
         # 클릭해서 여는 순간 _build_menu() 로 만든다.
         # status_item 에 직접 setMenu_ 를 지정하면 AppKit 이 클릭 이벤트를 가로채므로
         # setMenu_(None)으로 두고 popUpStatusItemMenu_ 로 띄운다.
-        self._status_item.setMenu_(None)
+        def _apply():
+            self._status_item.setMenu_(None)
+        _run_on_main(_apply)
 
     def _build_menu(self):
         callbacks = []
@@ -284,27 +324,30 @@ class WideIcon(pystray.Icon):
         return item
 
     def _assert_image(self):
-        if (getattr(self, "_last_pil_icon", None) is self._icon
+        pil_icon = self._icon
+        if pil_icon is None:
+            return
+        if (getattr(self, "_last_pil_icon", None) is pil_icon
                 and self._icon_image is not None):
             return
         b = io.BytesIO()
-        self._icon.save(b, "png")
+        pil_icon.save(b, "png")
         data = Foundation.NSData(b.getvalue())
         image = AppKit.NSImage.alloc().initWithData_(data)
         image.setSize_(AppKit.NSMakeSize(
-            self._icon.width / SCALE, self._icon.height / SCALE))
-        image.setTemplate_(bool(self._icon.info.get("is_template", False)))
+            pil_icon.width / SCALE, pil_icon.height / SCALE))
+        image.setTemplate_(bool(pil_icon.info.get("is_template", False)))
         self._icon_image = image
-        self._last_pil_icon = self._icon
+        self._last_pil_icon = pil_icon
         # 워커 스레드에서 setImage_ 하면 AppKit 이 메뉴바 아이템 폭을 다시 계산하지
-        # 않을 때가 있어, 값이 길어지면 그림이 옆 아이콘을 덮는다. 항상 메인 스레드에서.
-        button = self._status_item.button()
+        # 않을 때가 있어, 값이 길어지면 그림이 옆 아이콘을 덮는다. 항상 메인 스레드에서
+        # 최신 _icon_image 를 적용해 워커/메인 간 순서 역전으로 구버전이 덮어쓰이지 않게 한다.
         def _set_img():
-            button.setImage_(image)
-            button.setNeedsLayout_(True)
-            button.setNeedsDisplay_(True)
+            button = self._status_item.button()
+            current = self._icon_image
+            if button is not None and current is not None:
+                button.setImage_(current)
+                button.setNeedsLayout_(True)
+                button.setNeedsDisplay_(True)
 
-        if Foundation.NSThread.isMainThread():
-            _set_img()
-        else:
-            AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(_set_img)
+        _run_on_main(_set_img)
