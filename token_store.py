@@ -43,10 +43,19 @@ SKEW = 120
 # 워커 스레드와 수동 새로고침 스레드가 동시에 refresh 하면 한쪽이 회전시킨
 # 토큰 때문에 다른 쪽이 무효화된다. 갱신 구간 전체를 직렬화한다.
 _lock = threading.Lock()
+_PERMANENT_OAUTH_ERRORS = frozenset({"invalid_grant", "invalid_token", "unauthorized_client"})
+_EXPIRED_REFRESH_MSG = "refresh 토큰 만료 · claude auth login 필요"
+# invalid_grant 등으로 영구 거부된 refresh 토큰은 프로세스 수명 동안 재전송하지 않는다.
+# 사용자가 `claude auth login`으로 재로그인하면 새 refresh 토큰 문자열이 들어오므로 즉시 복구된다.
+_dead_refresh_tokens: set[str] = set()
 
 
 class AuthError(RuntimeError):
     """갱신으로 복구 불가 - 사용자가 다시 로그인해야 하는 상태."""
+
+
+class _InvalidGrantError(AuthError):
+    """서버가 refresh 토큰 자체를 영구 거부함 (재시도 무의미)."""
 
 
 def _cache_path() -> Path:
@@ -130,8 +139,38 @@ def _save(tok: dict) -> None:
         pass          # 저장 실패해도 이번 호출은 살아있는 토큰으로 진행
 
 
+def _clear_cache() -> None:
+    """만료·거부된 로컬 토큰 캐시를 정리해 죽은 refresh 토큰 재전송을 막는다."""
+    try:
+        _cache_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _usable(tok: dict | None) -> bool:
     return tok is not None and tok["expiresAt"] - SKEW > time.time()
+
+
+def _oauth_error_code(exc: urllib.error.HTTPError) -> str | None:
+    """OAuth 오류 응답 본문에서 표준 error 코드(예: invalid_grant)를 읽는다."""
+    try:
+        raw = exc.read()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("error"), str):
+        return data["error"].strip().lower()
+    return None
+
+
+def _is_permanent_grant_error(exc: urllib.error.HTTPError) -> bool:
+    if exc.code in (401, 403):
+        return True
+    if exc.code == 400 and _oauth_error_code(exc) in _PERMANENT_OAUTH_ERRORS:
+        return True
+    return False
 
 
 def _post(body: dict, content_type: str) -> dict:
@@ -155,15 +194,16 @@ def _refresh(refresh_token: str) -> dict:
     try:
         d = _post(body, "application/json")
     except urllib.error.HTTPError as e:
+        if _is_permanent_grant_error(e):
+            raise _InvalidGrantError(_EXPIRED_REFRESH_MSG) from e
         if e.code in (400, 415):
-            # 400 은 서버가 form-encoded 를 요구하는 경우일 수도, refresh 토큰이
-            # 죽은 경우일 수도 있다. 인코딩을 바꿔 한 번만 더 시도한다(무해).
+            # 400/415 가 인코딩 요구 때문인 경우에만 form-encoded 로 한 번 더 시도한다.
             try:
                 d = _post(body, "application/x-www-form-urlencoded")
             except urllib.error.HTTPError as e2:
+                if _is_permanent_grant_error(e2):
+                    raise _InvalidGrantError(_EXPIRED_REFRESH_MSG) from e2
                 raise AuthError(f"토큰 갱신 거부 (HTTP {e2.code})") from e2
-        elif e.code in (401, 403):
-            raise AuthError("refresh 토큰 만료 · claude 재로그인 필요") from e
         else:
             raise
     access = d.get("access_token")
@@ -181,6 +221,12 @@ def _refresh(refresh_token: str) -> dict:
     }
     _save(tok)
     return tok
+
+
+def _mark_dead_refresh(refresh_token: str) -> None:
+    if len(_dead_refresh_tokens) >= 32:
+        _dead_refresh_tokens.clear()
+    _dead_refresh_tokens.add(refresh_token)
 
 
 def get_access_token(force_refresh: bool = False) -> str:
@@ -201,16 +247,27 @@ def get_access_token(force_refresh: bool = False) -> str:
         # 파일/키체인 쪽 토큰은 이미 죽어 있으므로 캐시 쪽이 먼저 와야 한다.
         cands = [t for t in sources if t and t["refreshToken"]]
         if not cands:
-            raise AuthError("credentials.json/키체인에서 토큰을 찾지 못함 · claude 로그인 필요")
+            raise AuthError("토큰 없음 · claude auth login 필요")
         cands.sort(key=lambda t: t["expiresAt"], reverse=True)
+        cache_rt = cache["refreshToken"] if cache else None
         seen, last_err = set(), None
         for tok in cands:
             rt = tok["refreshToken"]
             if rt in seen:
                 continue
             seen.add(rt)
+            if rt in _dead_refresh_tokens:
+                if cache_rt and rt == cache_rt:
+                    _clear_cache()
+                last_err = last_err or _InvalidGrantError(_EXPIRED_REFRESH_MSG)
+                continue
             try:
                 return _refresh(rt)["accessToken"]
+            except _InvalidGrantError as e:
+                _mark_dead_refresh(rt)
+                if cache_rt and rt == cache_rt:
+                    _clear_cache()
+                last_err = e          # 다른 소스의 refresh 토큰으로 한 번 더
             except AuthError as e:
                 last_err = e          # 다른 소스의 refresh 토큰으로 한 번 더
         raise last_err or AuthError("토큰 갱신 실패")
