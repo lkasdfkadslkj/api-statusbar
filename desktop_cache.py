@@ -1,70 +1,132 @@
-"""desktop_cache.py - Claude 데스크톱 앱이 이미 로컬에 남기는 usage 캐시를 읽는다.
+"""desktop_cache.py - 로컬에 저장된 Claude 사용량 캐시를 읽는다 (API 호출 0회).
 
-Claude 데스크톱 앱(트레이의 GUI 버전)은 켜져 있는 동안 자체적으로
-usage 엔드포인트를 15분 간격(벽시계 15분 단위에 정렬, 예: :14:54/:29:54/:44:54/:59:54)
-으로 폴링해 아래 파일에 이력을 남긴다(2026-09-11 실측; 과거엔 5분이었을 수 있음):
+지원 소스 (타임스탬프가 가장 최신인 샘플 자동 선택):
+1. Claude Code `statusLine` 실시간 캐시 (`%APPDATA%\\claude-usage-tray\\claude_code_usage.json`)
+2. RunCat 호환 캐시 (`%USERPROFILE%\\.claude\\runcat-usage.json`)
+3. Claude 데스크톱 앱 로컬 캐시 (꼬리 4KB 고속 파서):
+   - 클래식 설치: `%APPDATA%\\Claude\\plan-usage-history.json`
+   - 최신 Windows MSIX: `%LOCALAPPDATA%\\Claude-Data\\anthropicpbc.claude_*\\plan-usage-history.json`
+   - 구 Windows MSIX: `%LOCALAPPDATA%\\Packages\\AnthropicPBC.Claude_*\\LocalCache\\Roaming\\Claude\\plan-usage-history.json`
 
-  %APPDATA%/Claude/plan-usage-history.json
-  {"version":2,"samples":[{"t":<ms epoch>,"org":"<uuid>",
-                            "u":{"fh":<5h %>,"sd":<7d %>}}, ...]}
-
-이 파일을 읽기만 하면 우리가 엔드포인트를 직접 호출할 필요가 없다.
-API 호출 0회, rate limit 걱정 없음, 데스크톱 앱이 갱신하는 주기(~15분)로 신선.
-(단, 데스크톱 앱 자체가 15분보다 자주 갱신하지 않으므로 이 파일도 그 이상 신선할 수 없다.)
-
-데스크톱 앱이 꺼져 있으면 파일이 갱신되지 않는다 - 그 경우 taskbar.py 가
-usage_api.py 로 폴백한다(오래된 샘플로 판단).
+캐시가 10분(STALE_AFTER)보다 오래되면 `taskbar.py`가 `usage_api.py`로 폴백한다.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import claude_plan
-from usage_api import Limit, Status
+import config
+from models import Limit, parse_reset_iso, severity
+from usage_api import Status
+
 
 def _cache_path() -> Path:
-    """%APPDATA%\\Claude\\plan-usage-history.json.
-
-    AppData/Roaming 을 하드코딩하지 않는다. 로밍 프로파일이 다른 위치로
-    리다이렉트된 환경에서 config.py(%APPDATA% 사용)와 어긋나는 것을 막는다.
-    """
+    """%APPDATA%\\Claude\\plan-usage-history.json (클래식 설치 경로)."""
     base = os.environ.get("APPDATA")
     root = Path(base) if base else Path.home() / "AppData" / "Roaming"
     return root / "Claude" / "plan-usage-history.json"
 
 
-CACHE_PATH = _cache_path()
+def _local_appdata_root() -> Path:
+    base = os.environ.get("LOCALAPPDATA")
+    return Path(base) if base else Path.home() / "AppData" / "Local"
 
-# 이보다 오래되면 데스크톱 앱이 꺼진 것으로 보고 API 폴백을 '시도'하는 기준.
-# (유휴/절전 중엔 이 기기 사용량이 안 늘므로 값은 그대로 유효 → 넉넉히 60분)
-STALE_AFTER = 60 * 60
-# 이보다 오래된 값만 '오래됨'으로 흐리게(dim) 표시. 5시간 창이 리셋됐을 수 있는
-# 구간부터는 값이 실제와 다를 수 있으므로 그때만 신뢰도를 낮춰 보여준다.
+
+def _msix_desktop_cache_paths() -> list[Path]:
+    """Windows MSIX(신/구) Claude Desktop의 plan-usage-history.json 후보 경로 목록."""
+    local_root = _local_appdata_root()
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p).lower()
+        if key not in seen and p.is_file():
+            seen.add(key)
+            found.append(p)
+
+    # 1) 최신 Windows MSIX: %LOCALAPPDATA%\Claude-Data\anthropicpbc.claude_<ID>\plan-usage-history.json
+    claude_data = local_root / "Claude-Data"
+    try:
+        if claude_data.is_dir():
+            for entry in claude_data.iterdir():
+                if entry.is_dir() and entry.name.lower().startswith("anthropicpbc.claude_"):
+                    _add(entry / "plan-usage-history.json")
+    except OSError:
+        pass
+
+    # 2) 구 Windows MSIX: %LOCALAPPDATA%\Packages\AnthropicPBC.Claude_<ID>\LocalCache\Roaming\Claude\plan-usage-history.json
+    packages = local_root / "Packages"
+    try:
+        if packages.is_dir():
+            for entry in packages.iterdir():
+                if entry.is_dir() and entry.name.lower().startswith("anthropicpbc.claude_"):
+                    _add(entry / "LocalCache" / "Roaming" / "Claude" / "plan-usage-history.json")
+    except OSError:
+        pass
+
+    return found
+
+
+def _desktop_cache_paths() -> list[Path]:
+    paths: list[Path] = [CACHE_PATH]
+    seen = {str(CACHE_PATH).lower()}
+    for p in _msix_desktop_cache_paths():
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            paths.append(p)
+    return paths
+
+
+def _statusline_cache_path() -> Path:
+    return config.config_dir() / "claude_code_usage.json"
+
+
+CACHE_PATH = _cache_path()
+STATUSLINE_CACHE_PATH = _statusline_cache_path()
+RUNCAT_CACHE_PATH = Path.home() / ".claude" / "runcat-usage.json"
+
+# 10분 이상 갱신이 없으면 다른 기기 사용량 반영을 위해 API 폴백을 시도한다.
+STALE_AFTER = 10 * 60
+# 3시간 이상 된 캐시만 흐리게(dim) 표시한다.
 DIM_AFTER = 3 * 60 * 60
 
+TAIL_BYTES = 4096
 
-TAIL_BYTES = 4096   # 마지막 샘플 하나를 담기에 충분한 꼬리 크기
+
+def _norm_pct(val) -> int | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return max(0, min(100, round(float(val))))
+    return None
+
+
+def _parse_reset(val) -> datetime | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)) and math.isfinite(val):
+        if val <= 86400:
+            return None
+        try:
+            return datetime.fromtimestamp(float(val), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(val, str) and val.strip():
+        return parse_reset_iso(val.strip())
+    return None
 
 
 def _last_sample_from_tail(path: Path) -> dict | None:
-    """파일 꼬리만 읽어 마지막 샘플 하나를 파싱한다.
-
-    이 파일은 데스크톱 앱이 주기적으로(실측 15분) append 하므로 장기적으로 수만 개까지 커진다.
-    우리가 필요한 건 마지막 샘플 하나뿐이라 매번 전체를 JSON 파싱하는 건 낭비다.
-    찾지 못하면 None 을 반환하고, 호출자가 전체 파싱으로 폴백한다
-    (파일 포맷이 바뀌어도 안전).
-    """
+    """파일 꼬리만 읽어 마지막 샘플 하나를 파싱한다."""
     with path.open("rb") as f:
         f.seek(0, 2)
         size = f.tell()
         f.seek(max(0, size - TAIL_BYTES))
         tail = f.read().decode("utf-8", "ignore")
-    # '{' 위치를 오른쪽부터 훑으며 raw_decode 로 그 지점에서 시작하는 객체 하나만
-    # 파싱한다(뒤에 남은 ']}' 같은 잔여물은 raw_decode 가 무시).
-    # 안쪽의 {"fh":..,"sd":..} 를 먼저 만나므로 'u' 키를 가진 객체까지 계속 진행한다.
     dec = json.JSONDecoder()
     for start in range(len(tail) - 1, -1, -1):
         if tail[start] != "{":
@@ -72,73 +134,132 @@ def _last_sample_from_tail(path: Path) -> dict | None:
         try:
             obj, _ = dec.raw_decode(tail[start:])
         except ValueError:
-            continue                 # 꼬리에서 잘린 불완전한 객체
+            continue
         if isinstance(obj, dict) and "u" in obj:
             return obj
     return None
 
 
-def _sev(pct: int | None) -> str:
-    if pct is None:
-        return "normal"
-    if pct >= 90:
-        return "critical"
-    if pct >= 75:
-        return "warning"
-    return "normal"
-
-
-def read_latest() -> tuple[Status, float] | None:
-    """(Status, 샘플 나이(초)) 반환. 파일 없거나 파싱 실패면 None.
-
-    resets_at 은 이 파일에 없으므로 5h와 7d 모두 제공하지 않음(None).
-    """
+def _candidate_from_desktop(path: Path) -> tuple[Limit, Limit, float, str, str | None] | None:
     last = None
     try:
-        last = _last_sample_from_tail(CACHE_PATH)
+        last = _last_sample_from_tail(path)
     except OSError:
         return None
     except Exception:
-        last = None            # 꼬리 파싱 실패 → 아래 전체 파싱으로 폴백
+        last = None
     if last is None:
         try:
-            data = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
         if not isinstance(data, dict):
             return None
         samples = data.get("samples")
-        if not isinstance(samples, list) or not samples:
-            return None
-        if not isinstance(samples[-1], dict):
+        if not isinstance(samples, list) or not samples or not isinstance(samples[-1], dict):
             return None
         last = samples[-1]
     u = last.get("u") or {}
     if not isinstance(u, dict):
         return None
-    fh, sd = u.get("fh"), u.get("sd")
+    fh, sd = _norm_pct(u.get("fh")), _norm_pct(u.get("sd"))
     if fh is None and sd is None:
         return None
     try:
-        ts_s = float(last.get("t", 0)) / 1000
+        ts_s = float(last.get("t", 0)) / 1000.0
     except (TypeError, ValueError):
         return None
     if ts_s <= 0:
         return None
-    age = time.time() - ts_s
+    session = Limit(fh, severity(fh), None, fh is not None)
+    weekly = Limit(sd, severity(sd), None, False)
+    org = last.get("org") if isinstance(last.get("org"), str) else None
+    return session, weekly, ts_s, "desktop", org
 
-    # 샘플 시각으로 실제 사용량 창의 리셋 시각을 추정할 수 없다.
-    session = Limit(fh, _sev(fh), None, True)
-    weekly = Limit(sd, _sev(sd), None, False)
-    plan = claude_plan.read_plan(last["org"]) if last.get("org") else None
+
+def _candidate_from_statusline(path: Path) -> tuple[Limit, Limit, float, str, str | None] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_t = data.get("t")
+    if not isinstance(raw_t, (int, float)) or isinstance(raw_t, bool) or raw_t <= 0:
+        return None
+    fh_obj = data.get("five_hour") if isinstance(data.get("five_hour"), dict) else {}
+    sd_obj = data.get("seven_day") if isinstance(data.get("seven_day"), dict) else {}
+    fh = _norm_pct(fh_obj.get("used_percentage"))
+    sd = _norm_pct(sd_obj.get("used_percentage"))
+    if fh is None and sd is None:
+        return None
+    fh_reset = _parse_reset(fh_obj.get("resets_at"))
+    sd_reset = _parse_reset(sd_obj.get("resets_at"))
+    session = Limit(fh, severity(fh), fh_reset, fh is not None)
+    weekly = Limit(sd, severity(sd), sd_reset, sd is not None)
+    return session, weekly, float(raw_t), "claude_code", None
+
+
+def _candidate_from_runcat(path: Path) -> tuple[Limit, Limit, float, str, str | None] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    updated = _parse_reset(data.get("lastUpdatedDate"))
+    if updated is None:
+        return None
+    metrics = data.get("metrics")
+    if not isinstance(metrics, list):
+        return None
+    fh = None
+    sd = None
+    for m in metrics:
+        if not isinstance(m, dict):
+            continue
+        title = m.get("title")
+        norm = m.get("normalizedValue")
+        if isinstance(norm, (int, float)) and not isinstance(norm, bool) and math.isfinite(norm):
+            if title == "5h":
+                fh = _norm_pct(norm * 100.0)
+            elif title == "7d":
+                sd = _norm_pct(norm * 100.0)
+    if fh is None and sd is None:
+        return None
+    session = Limit(fh, severity(fh), None, fh is not None)
+    weekly = Limit(sd, severity(sd), None, sd is not None)
+    return session, weekly, updated.timestamp(), "claude_code", None
+
+
+def read_latest() -> tuple[Status, float] | None:
+    """로컬 캐시 후보(statusLine / RunCat / Desktop 클래식·MSIX) 중 가장 최신 샘플 반환."""
+    raw_candidates = [
+        _candidate_from_statusline(STATUSLINE_CACHE_PATH),
+        _candidate_from_runcat(RUNCAT_CACHE_PATH),
+    ]
+    for path in _desktop_cache_paths():
+        raw_candidates.append(_candidate_from_desktop(path))
+    candidates = [c for c in raw_candidates if c is not None]
+    if not candidates:
+        return None
+
+    session, weekly, ts_s, source, org = max(candidates, key=lambda item: item[2])
+    age = max(0.0, time.time() - ts_s)
+    if source == "desktop":
+        plan = claude_plan.read_plan(org) if org else None
+    else:
+        plan = claude_plan.read_plan()
     return Status(session, weekly, 0.0, 0.0, ok=True, plan=plan), age
 
 
 if __name__ == "__main__":
     r = read_latest()
     if r is None:
-        print("캐시 없음/파싱 실패 - Claude 데스크톱 앱이 한 번도 안 켜졌을 수 있음")
+        print("캐시 없음/파싱 실패 - Claude Code 또는 Claude 데스크톱 캐시가 없음")
     else:
         s, age = r
-        print(f"5h: {s.session.percent}% | 7d: {s.weekly.percent}% "
-              f"| 샘플 나이: {age:.0f}초 {'(신선)' if age < STALE_AFTER else '(오래됨→폴백 필요)'}")
+        print(
+            f"5h: {s.session.percent}% | 7d: {s.weekly.percent}% "
+            f"| 샘플 나이: {age:.0f}초 {'(신선)' if age < STALE_AFTER else '(오래됨→폴백 필요)'}"
+        )

@@ -3,3 +3,9 @@ __pycache__/
 build/
 dist/
 *.spec
+!LLMUsage.spec
+
+.venv/
+.local/
+
+.DS_Store

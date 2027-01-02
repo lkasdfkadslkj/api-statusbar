@@ -1,92 +1,81 @@
-# LLMUsage (Windows)
+# LLMUsage (Windows 작업표시줄 사용량 오버레이)
 
-Windows 작업표시줄에 **Claude**, **Gemini**, **Codex**의 5시간 / 7일(주간) 사용률과 잔여 리셋 시간을 실시간으로 표시하는 위젯.
+Claude · Gemini · ChatGPT Codex의 **5시간 / 주간 사용량**을 Windows 10/11 작업표시줄(트레이 시계 왼쪽)에 **완전 투명 픽셀 알파 오버레이**로 실시간 표시합니다.
 
+> macOS 메뉴바 버전은 [`macos`](../../tree/macos) 브랜치를 참고하세요.
+
+---
+
+## 주요 기능
+
+- **투명 작업표시줄 오버레이 & 2가지 스타일**
+  - Win32 `WS_EX_LAYERED` + `UpdateLayeredWindow` + Pillow 2x 슈퍼샘플링 렌더링으로 작업표시줄의 Mica/블러 배경과 자연스럽게 어우러집니다.
+  - **막대바형(기본)**: `[로고] 5h [════] 81%` / `7d [══] 45%`
+  - **컴팩트형**: `[로고] 81% / 45%` (여러 모델을 동시에 띄울 때 공간 절약)
+  - 표시 항목 선택: `5시간 + 주간` / `5시간만` / `주간만`
+  - Windows 시스템 작업표시줄 테마 자동 감지(`자동 / 라이트 / 다크`)
+- **다중 모델 동시 표시 & Windows 11 스타일 상단 플라이아웃**
+  - 좌클릭 또는 우클릭으로 작업표시줄 바로 위에 플라이아웃 카드를 엽니다.
+  - **모델 선택 체크박스(`Claude`, `Gemini`, `Codex`)**와 **테마 전환(`자동/라이트/다크`)**은 클릭해도 팝업이 닫히지 않고 즉시 작업표시줄과 팝업을 함께 갱신합니다(최소 1개 선택 보장).
+  - **더블클릭**: 단일 모델 표시 중에는 `Claude → Gemini → Codex` 순환, 복수 모델 표시 중에는 즉시 새로고침.
+  - **호버 툴팁**: 마우스를 올리면 모델별 리셋 남은 시간, 플랜, 마지막 갱신 시각을 요약해 보여줍니다.
+- **전체화면 & 자동 숨김 작업표시줄 자동 대응**
+  - 유튜브 전체화면(`F`), 게임, 영상 재생 등 실제 전체화면 앱 진입 시 오버레이를 자동으로 숨기고 종료 시 즉시 복원합니다(일반 창 최대화 시에는 숨기지 않음).
+  - 다중 모니터(Per-Monitor DPI v2) 및 500ms 위치 추적을 지원합니다.
+- **통합 설정 GUI & Windows 로그인 시 자동 실행**
+  - 플라이아웃의 `설정…`에서 표시 항목, 위젯 스타일, 대상 모니터(`모든/주/보조`), X/Y 오프셋, 위험 색상 `%`, `HKCU\...\Run` 로그인 자동 실행, 갱신 주기 3종을 한 번에 설정할 수 있습니다.
+
+---
+
+## 서비스별 데이터 소스
+
+| 서비스 | 1순위 조회 경로 | 폴백 / 캐시 |
+| :--- | :--- | :--- |
+| **Claude** | `claude_statusline.py` 실시간 캐시(`%APPDATA%\claude-usage-tray\claude_code_usage.json`), RunCat 캐시(`~/.claude/runcat-usage.json`), Claude 데스크톱 캐시(클래식 `%APPDATA%\Claude\`, 최신 MSIX `%LOCALAPPDATA%\Claude-Data\anthropicpbc.claude_*\`, 구 MSIX `%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_*\LocalCache\Roaming\Claude\`) 중 최신값 (API 호출 0회) | 10분 경과 또는 수동 새로고침 시 Anthropic OAuth `/api/oauth/usage` 조회 (429 쿨다운 준수, `last_usage.json` 복원) |
+| **Gemini** | 공식 Antigravity CLI(`agy`, `irm https://antigravity.google/cli/install.ps1 \| iex` 설치 후 1회 로그인) `statusLine` JSON을 Windows 내장 ConPTY(`win_conpty.py`)로 콘솔 창 없이 조회 (토큰 소모 0, 이메일 해시로 계정 분리) | `agy` 미설치 시 구버전 로컬 `language_server` Connect RPC 폴백 + `last_gemini_usage.json` 캐시 |
+| **Codex** | `codex app-server` JSON-RPC(`account/rateLimits/read`, 숨김 창 실행) | 60초 메모리 캐시 + 실패 시 지수 백오프(30s→300s) + `last_codex_usage.json` 캐시 |
+
+### Claude Code `statusLine` 실시간 연동 (권장)
+
+`%USERPROFILE%\.claude\settings.json`에 `claude_statusline.py`를 등록하면 Claude Code가 응답할 때마다 API 추가 호출 없이 즉시 최신 5h/7d 사용률과 리셋 시각이 작업표시줄에 반영됩니다.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "python \"C:\\path\\to\\claude_statusline.py\""
+  }
+}
 ```
-Claude 5h [====      ] 30%
-Claude 7d [==        ]  4%
-```
-또는
-```
-Gemini 5h [==        ] 18%
-Gemini 7d [=         ]  3%
-```
 
-## 특징
+---
 
-- **Claude / Gemini / Codex 지원:**
-  - 우클릭 메뉴의 **'모델 전환하기'**에 커서를 올리면 열리는 하위 메뉴에서 `Claude`, `Gemini`, `Codex`를 바로 선택할 수 있습니다. 현재 선택된 서비스에는 표시가 붙습니다.
-  - 전환 시 인메모리 캐시를 통해 0.002초 만에 깜빡임 없이 즉각 화면이 전환됩니다.
-- **우클릭 메뉴 내 리셋 시간 확인:**
-  - 우클릭 시 최상단에 현재 모델의 **5시간 및 7일(주간) 사용량과 남은 리셋 시간**이 실시간으로 표시됩니다. (예: `Claude 5시간: 100% (2시간 20분 후)`)
-  - Claude, Gemini, Codex 모두 지원합니다. Claude 데스크톱 캐시에는 리셋 시각이 없어 해당 캐시를 표시할 때는 남은 시간을 생략합니다.
-- **로컬 캐시 및 Language Server 연동 (API 호출 최소화):**
-  - **Claude:** Claude 데스크톱 앱이 로컬에 남기는 사용량 캐시(`%APPDATA%\Claude\plan-usage-history.json`)를 우선 읽어 API 호출 0회로 동작하며, 앱 미실행 시에만 OAuth usage 엔드포인트로 폴백합니다. 이 엔드포인트만 실제 429(rate limit) 위험이 있어 `poll_seconds`(기본 15분, 최소 600초 권장)로 안전하게 스로틀합니다. 참고로 데스크톱 앱 자체도 이 엔드포인트를 15분 간격(벽시계 정렬)으로만 폴링하므로, 로컬 캐시를 아무리 자주 읽어도 원본 데이터가 15분보다 신선할 수는 없습니다.
-  - **Gemini:** Google Antigravity의 로컬 `language_server.exe`(127.0.0.1)와 직접 통신합니다. 외부 API 호출이 아니라 429 위험이 없어 `fast_poll_seconds`(기본 60초)마다 갱신하며, 모델 전환 시에는 항상 즉시(`forceRefresh`) 동기화됩니다.
-  - **Codex:** 공식 `codex app-server`를 로컬 subprocess로 띄워 `account/rateLimits/read`를 조회합니다. 이것도 로컬 호출이라 429 위험이 없어 `fast_poll_seconds`(기본 60초)마다 갱신하며, 수동 새로고침도 지원합니다. 실패하면 마지막 성공값을 흐리게 유지하고 60초 후 재시도합니다.
-- **별도 로그인 화면 없음:**
-  - Claude: 이미 로그인된 Claude 데스크톱 앱 또는 Claude Code CLI(`~/.claude/.credentials.json`)의 자격증명을 재사용합니다.
-  - Gemini: Antigravity IDE가 로그인되어 있으면 실행 중인 로컬 언어 서버를 자동 감지해 즉시 연동됩니다.
-  - Codex: 설치된 Codex의 ChatGPT 로그인 세션을 재사용합니다. 위젯은 인증 토큰을 직접 읽거나 저장하지 않습니다.
-- **Windows 11 작업표시줄 완벽 대응:**
-  - Win11에서 사라진 Deskband API 대신, 자체 topmost 오버레이 창을 작업표시줄 트레이 시계 왼쪽 좌표에 실시간 추적해 오차 없이 고정합니다. (듀얼 모니터 지원)
+## 실행 및 단일 EXE 빌드
 
-## 사용 전 준비
-
-1. **Claude 사용 시:** Claude 데스크톱 앱(권장) 또는 Claude Code CLI(`claude`)에 먼저 로그인되어 있어야 합니다.
-2. **Gemini 사용 시:** Google Antigravity IDE가 설치 및 로그인되어 실행 중이면 자동으로 감지됩니다.
-
-3. **Codex 사용 시:** Codex 데스크톱 앱 또는 CLI를 설치하고 ChatGPT 계정으로 로그인하세요. 로그인이 인식되지 않으면 터미널에서 `codex login`을 실행하세요. API 키 전용 로그인은 구독 사용량 조회 대상이 아닙니다.
-   - PATH의 `codex.exe`, Windows 데스크톱 설치 경로, npm 설치본 순으로 자동 탐색합니다.
-   - `CODEX_HOME`을 지정했다면 해당 환경의 로그인 세션을 사용합니다.
-   - 기본 `codex` 한도의 **사용한 비율**을 표시합니다. 서버가 5시간/7일 창을 제공하지 않으면 해당 줄은 `--`로 표시하며, 다른 기간이나 모델별 한도를 대신 표시하지 않습니다.
-
-## 실행 및 조작
-
-1. [Releases](../../releases)에서 최신 릴리즈의 `LLMUsage.exe` 다운로드
-2. 실행 시 작업표시줄 시계 왼쪽에 자동으로 배치됩니다.
-3. **우클릭 메뉴 기능:**
-   - **사용량 및 리셋 시간 확인**: 5시간 / 7일 리셋까지 남은 시간 확인
-   - **모델 전환하기**: 커서를 올려 `Claude` / `Gemini` / `Codex` 중 직접 선택
-   - **지금 새로고침**: 실시간 최신 사용량 강제 갱신
-     - Claude: 수동 새로고침은 캐시 나이와 자동 조회 간격에 관계없이 `/usage`를 즉시 조회합니다. 중복 조회 방지 락과 서버의 429 쿨다운은 모든 조회가 공유합니다. 429 쿨다운 중에는 "대기중 N분"을 표시하며, 서버가 대기 시간을 주지 않으면 자동 조회 간격만큼 기다립니다. 자동 조회는 기존처럼 신선한 데스크톱 캐시를 우선 사용합니다.
-     - Gemini/Codex: 로컬 프로세스/로컬 서버 호출이라 429 위험이 없습니다.
-   - **설정 파일 열기**: `%APPDATA%\claude-usage-tray\config.json` 편집
-   - **종료**: 위젯 종료
-
-## 설정 (`config.json`)
-
-`%APPDATA%\claude-usage-tray\config.json`에서 아래 설정을 변경할 수 있습니다:
-- `"service"`: 기본 서비스 (`"claude"`, `"gemini"`, `"codex"`)
-- `"taskbar_x_offset"` / `"taskbar_y_offset"`: 작업표시줄 위젯 미세 위치 조정
-- `"monitor"`: `"all"` (모든 모니터), `"primary"`, `"secondary"`
-- `"crit_pct"`: 위험(빨간색) 임계값 (%)
-
-## 파일 구성
-
-- `taskbar.py` — 메인. 작업표시줄 오버레이 UI, 메뉴 및 모델 전환
-- `codex_api.py` — Codex App Server 조회 및 별도 사용량 캐시(`last_codex_usage.json`)
-- `gemini_api.py` — Gemini 언어 서버 자동 탐색 및 Quota RPC 클라이언트
-- `gemini_cache.py` — Gemini 사용량 로컬 디스크 캐시
-- `desktop_cache.py` — Claude 데스크톱 앱 로컬 캐시 파서
-- `usage_api.py` — Claude OAuth usage API 폴백 클라이언트
-- `config.py` — 설정 로드/저장 및 캐시 관리
-- `widget.py`, `tray.py` — 대체 UI(플로팅 위젯 / 트레이 아이콘)
-
-## 소스 실행 및 검증
+### 개발 환경 실행
 
 ```powershell
-python -m pip install -r requirements.txt
+pip install -r requirements.txt
 python taskbar.py
+# 특정 서비스로 바로 시작:
+python taskbar.py --service gemini
+```
+
+### Windows 단일 실행 파일(`LLMUsage.exe`) 빌드
+
+```powershell
+pip install -r requirements.txt pyinstaller
+pyinstaller LLMUsage.spec
+```
+
+빌드가 완료되면 `dist\LLMUsage.exe` 단일 파일이 생성됩니다(콘솔 창 없음, `combined_icon.ico` 및 브랜드 아이콘 내장).
+
+---
+
+## 테스트 실행
+
+Win32 의존부는 플랫폼 가드와 순수 기하학/로직 모듈로 분리되어 있어 Windows와 macOS 양쪽에서 전체 단위 테스트를 실행할 수 있습니다.
+
+```bash
 python -m unittest discover -s tests -v
 ```
-
-실행 파일 빌드(빌드 도구: `python -m pip install pyinstaller`):
-
-```powershell
-python -m PyInstaller --onefile --noconsole --name LLMUsage taskbar.py
-```
-
-결과는 `dist/LLMUsage.exe`입니다. 기존 실행 파일을 종료한 뒤 새 파일을 실행하고 우클릭 → **모델 전환하기**로 Codex를 선택하세요.
-
-Codex 연동 규격: [공식 App Server 문서](https://learn.chatgpt.com/docs/app-server).

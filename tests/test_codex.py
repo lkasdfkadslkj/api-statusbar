@@ -1,205 +1,235 @@
-import io
-import json
+import math
+import os
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import codex_api
+import config
+import gemini_api
+import models
 import taskbar
+import usage_api
 
 
-def payload(primary=23, weekly=61):
-    return {"rateLimits": {"limitId": "codex", "primary": {
-        "usedPercent": primary, "windowDurationMins": 300, "resetsAt": 1900000000},
-        "secondary": {"usedPercent": weekly, "windowDurationMins": 10080,
-                      "resetsAt": 1900600000}}}
-
-
-class ParsingTests(unittest.TestCase):
-    def test_used_percent_and_utc_reset(self):
-        s = codex_api.parse_usage(payload())
-        self.assertEqual((s.session.percent, s.weekly.percent), (23, 61))
-        self.assertEqual(s.session.resets_at.timestamp(), 1900000000)
-        self.assertIsNotNone(s.session.resets_at.tzinfo)
-
-    def test_named_codex_bucket_takes_precedence(self):
-        data = payload(99, 99)
-        data["rateLimitsByLimitId"] = {"codex": payload(10, 20)["rateLimits"]}
-        self.assertEqual(codex_api.parse_usage(data).session.percent, 10)
-
-    def test_windows_are_identified_by_duration(self):
-        data = payload()
-        snapshot = data["rateLimits"]
-        snapshot["primary"], snapshot["secondary"] = snapshot["secondary"], None
-        s = codex_api.parse_usage(data)
-        self.assertIsNone(s.session.percent)
-        self.assertEqual(s.weekly.percent, 61)
-        snapshot["primary"]["windowDurationMins"] = 60
-        self.assertIsNone(codex_api.parse_usage(data).weekly.percent)
-
-    def test_invalid_percent_is_not_zero(self):
-        for value in (None, "20", True, float("nan"), float("inf")):
-            with self.subTest(value=value):
-                self.assertIsNone(codex_api.parse_usage(payload(value)).session.percent)
-        self.assertEqual(codex_api.parse_usage(payload(0)).session.percent, 0)
-
-    def test_wrong_bucket_not_shown_as_codex(self):
-        data = payload()
-        data["rateLimits"]["limitId"] = "codex_other"
-        with self.assertRaises(codex_api.CodexError):
-            codex_api.parse_usage(data)
-
-    def test_cache_roundtrip_and_corruption(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
-            path = Path(directory) / "cache.json"
-            with patch.object(codex_api, "cache_path", return_value=path):
-                self.assertIsNone(codex_api.load_cache())
-                codex_api.save_cache(codex_api.parse_usage(payload()))
-                s, age = codex_api.load_cache()
-                self.assertEqual(s.weekly.percent, 61)
-                self.assertLess(age, 5)
-                self.assertEqual(s.session.resets_at.timestamp(), 1900000000)
-                path.write_text('{"ts": 0, "data": null}')
-                self.assertIsNone(codex_api.load_cache())
-                path.write_text('invalid')
-                self.assertIsNone(codex_api.load_cache())
-
-
-class ProtocolTests(unittest.TestCase):
-    def process(self, messages):
-        proc = Mock()
-        proc.stdout = io.StringIO("\n".join(json.dumps(m) for m in messages) + "\n")
-        proc.stdin = Mock()
-        proc.poll.return_value = None
-        return proc
-
-    def test_handshake_notifications_and_cleanup(self):
-        proc = self.process([{"id": 1, "result": {}},
-                             {"method": "account/updated", "params": {}},
-                             {"id": 2, "result": payload()}])
-        with patch.object(codex_api, "_command", return_value=["codex.exe", "app-server"]), \
-             patch.object(codex_api.subprocess, "Popen", return_value=proc):
-            result = codex_api.fetch_usage()
-        self.assertEqual(result, payload())
-        requests = [json.loads(c.args[0]) for c in proc.stdin.write.call_args_list]
-        self.assertEqual([m["method"] for m in requests],
-                         ["initialize", "initialized", "account/rateLimits/read"])
-        proc.terminate.assert_called_once()
-        proc.wait.assert_called()
-        proc.stdin.close.assert_called_once()
-
-    def test_rpc_error_redacted_and_process_closed(self):
-        proc = self.process([{"id": 1, "error": {"message": "secret account data"}}])
-        with patch.object(codex_api, "_command", return_value=["codex.exe"]), \
-             patch.object(codex_api.subprocess, "Popen", return_value=proc):
-            s = codex_api.get_status()
-        self.assertFalse(s.ok)
-        self.assertNotIn("secret", s.error)
-        proc.terminate.assert_called_once()
-
-    def test_timeout_cleans_up(self):
-        proc = self.process([])
-        with patch.object(codex_api, "_command", return_value=["codex.exe"]), \
-             patch.object(codex_api.subprocess, "Popen", return_value=proc), \
-             patch.object(codex_api, "TIMEOUT", 0):
-            s = codex_api.get_status()
-        self.assertFalse(s.ok)
-        self.assertIn("시간 초과", s.error)
-        proc.terminate.assert_called_once()
-
-
-class WidgetTests(unittest.TestCase):
+class CodexParsingAndBackoffTests(unittest.TestCase):
     def setUp(self):
-        self.bar = taskbar.TaskbarBar.__new__(taskbar.TaskbarBar)
-        b = self.bar
-        b._service = "codex"
-        b.cfg = {"poll_seconds": 900}
-        b._lock = threading.Lock()
-        b._codex_fetch_lock = threading.Lock()
-        b._codex_next_fetch = 0
-        b._service_status = dict.fromkeys(taskbar.SERVICES)
-        b._service_sample_ts = dict.fromkeys(taskbar.SERVICES, 0.0)
-        b._good = None
-        b._stale = False
-        b._err = None
-        b.root = Mock()
-        b.model_menu = Mock()
-        b.model_var = Mock()
-        b._redraw = Mock()
+        codex_api._last_status = None
+        codex_api._next_fetch = 0.0
+        codex_api._backoff = 30.0
 
-    def test_cache_and_poll_throttle(self):
-        s = codex_api.parse_usage(payload())
-        with patch.object(codex_api, "get_status", return_value=s) as fetch, \
-             patch.object(codex_api, "save_cache") as save, \
-             patch.object(taskbar.config, "save_cache") as claude_cache:
-            self.bar._fetch_codex()
-            self.bar._fetch_codex()
-        fetch.assert_called_once()
-        save.assert_called_once_with(s)
-        claude_cache.assert_not_called()
-        self.assertIs(self.bar._good, s)
+    def test_bucket_mapping_300m_and_10080m_only(self):
+        payload = {
+            "rateLimitsByLimitId": {
+                "other": {"limitId": "other", "primary": {"windowDurationMins": 300, "usedPercent": 99}},
+                "codex": {
+                    "limitId": "codex",
+                    "planType": "plus",
+                    "primary": {"windowDurationMins": 10080, "usedPercent": 41.4, "resetsAt": 1800500000},
+                    "secondary": {"windowDurationMins": 300, "usedPercent": 17.6, "resetsAt": 1800010000},
+                },
+            }
+        }
+        s = codex_api.parse_usage(payload)
+        self.assertIsInstance(s, codex_api.Status)
+        self.assertEqual(s.SERVICE, "codex")
+        self.assertEqual(s.session.percent, 18)
+        self.assertEqual(s.weekly.percent, 41)
+        self.assertEqual(s.plan, "plus")
 
-    def test_failed_refresh_retains_last_good(self):
-        old = codex_api.parse_usage(payload())
-        self.bar._good = old
-        failure = codex_api.Status(codex_api._limit(None), codex_api._limit(None),
-                                   0, 0, ok=False, error="offline")
-        with patch.object(codex_api, "get_status", return_value=failure), \
-             patch.object(codex_api, "save_cache") as save:
-            self.bar._fetch_codex()
-        self.assertIs(self.bar._good, old)
-        self.assertTrue(self.bar._stale)
-        self.assertEqual(self.bar._err, "offline")
-        save.assert_not_called()
+    def test_ignores_unknown_window_durations_and_rejects_bad_percent(self):
+        payload = {
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {"windowDurationMins": 60, "usedPercent": 88},
+                "secondary": {"windowDurationMins": 1440, "usedPercent": 55},
+            }
+        }
+        s = codex_api.parse_usage(payload)
+        self.assertIsNone(s.session.percent)
+        self.assertIsNone(s.weekly.percent)
 
-    def test_switch_during_request_does_not_overwrite_other_service(self):
-        old = codex_api.parse_usage(payload(1, 2))
-        self.bar._good = old
-        def fetch():
-            self.bar._service = "claude"
-            return codex_api.parse_usage(payload())
-        with patch.object(codex_api, "get_status", side_effect=fetch), \
-             patch.object(codex_api, "save_cache"):
-            self.bar._fetch_codex()
-        self.assertIs(self.bar._good, old)
-        self.assertEqual(self.bar._service_status["codex"].session.percent, 23)
+        with self.assertRaises(codex_api.CodexError):
+            codex_api.parse_usage(
+                {"rateLimits": {"primary": {"windowDurationMins": 300, "usedPercent": True}}}
+            )
+        with self.assertRaises(codex_api.CodexError):
+            codex_api.parse_usage(
+                {"rateLimits": {"primary": {"windowDurationMins": 300, "usedPercent": math.nan}}}
+            )
 
-    def test_direct_selection_and_old_cache_is_dimmed(self):
-        b = self.bar
-        b._service = "claude"
-        for svc in taskbar.SERVICES:
-            b._service_status[svc] = codex_api.parse_usage(payload())
-            b._service_sample_ts[svc] = time.time() - 90000
-        with patch.object(taskbar.threading, "Thread"):
-            for expected in ("codex", "gemini", "claude"):
-                b._select_model(expected)
-                self.assertEqual(b._service, expected)
-                self.assertEqual(b.cfg["service"], expected)
-                self.assertTrue(b._stale)
+    def test_exponential_backoff_30_to_300_and_cache_roundtrip(self):
+        now = 1000.0
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "last_codex_usage.json"
+            with patch.object(codex_api, "cache_path", return_value=cpath), \
+                 patch.object(codex_api.time, "monotonic", side_effect=lambda: now), \
+                 patch.object(codex_api, "fetch_usage", side_effect=codex_api.CodexError("실패")) as mock_fetch:
+                s1 = codex_api.get_status()
+                self.assertFalse(s1.ok)
+                self.assertEqual(codex_api._backoff, 60.0)
 
-    def test_current_or_unknown_selection_does_not_refetch(self):
-        with patch.object(taskbar.threading, "Thread") as thread:
-            self.bar._select_model("codex")
-            self.bar._select_model("unknown")
-        thread.assert_not_called()
-        self.assertEqual(self.bar._service, "codex")
+                # 백오프(30초) 동안 force=True여도 오류 백오프 준수
+                now += 10
+                s2 = codex_api.get_status(force=True)
+                self.assertFalse(s2.ok)
+                self.assertEqual(mock_fetch.call_count, 1)
 
-    def test_render_and_reset_menu_use_codex_labels(self):
-        b = self.bar
-        b._good = codex_api.parse_usage(payload())
-        b.menu = Mock()
-        b._update_menu()
-        b.menu.add_cascade.assert_called_once_with(label="모델 전환하기", menu=b.model_menu)
-        b.model_var.set.assert_called_once_with("codex")
-        labels = [c.kwargs.get("label", "") for c in b.menu.add_command.call_args_list]
-        self.assertTrue(labels[0].startswith("Codex 5시간: 23%"))
-        self.assertTrue(labels[1].startswith("Codex 7일: 61%"))
-        b._row = Mock()
-        b._render(Mock(), b._good, False, None, None)
-        self.assertEqual([c.args[2] for c in b._row.call_args_list], ["Codex 5h", "Codex 7d"])
+                # 30초 경과 후 재실패 → 백오프 60→120→240→300 상한
+                for step in (31, 61, 121, 241):
+                    now += step
+                    codex_api.get_status()
+                self.assertEqual(codex_api._backoff, 300.0)
+
+            # 성공 및 디스크 캐시 저장/복원
+            ok_payload = {
+                "rateLimits": {
+                    "limitId": "codex",
+                    "planType": "pro",
+                    "primary": {"windowDurationMins": 300, "usedPercent": 24, "resetsAt": 1800010000},
+                    "secondary": {"windowDurationMins": 10080, "usedPercent": 52, "resetsAt": 1800500000},
+                }
+            }
+            now += 301
+            with patch.object(codex_api, "cache_path", return_value=cpath), \
+                 patch.object(codex_api.time, "monotonic", side_effect=lambda: now), \
+                 patch.object(codex_api, "fetch_usage", return_value=ok_payload):
+                s_ok = codex_api.get_status()
+                self.assertTrue(s_ok.ok)
+                self.assertEqual(codex_api._backoff, 30.0)
+                loaded, _ = codex_api.load_cache()
+                self.assertEqual(loaded.session.percent, 24)
+                self.assertEqual(loaded.weekly.percent, 52)
+                self.assertEqual(loaded.plan, "pro")
+
+    def test_late_cross_service_response_is_discarded(self):
+        ctrl = taskbar.UsageController()
+        cfg = dict(config.DEFAULTS, service="codex", services=["codex"])
+        wrong_claude = usage_api.Status(models.Limit(88), models.Limit(77), ok=True)
+        wrong_gemini = gemini_api.Status(models.Limit(66), models.Limit(55), ok=True)
+        right_codex = codex_api.Status(models.Limit(12), models.Limit(34), ok=True, plan="plus")
+
+        with patch.object(config, "load", return_value=cfg):
+            # 잘못된 서비스 타입은 codex 슬롯에 들어갈 수 없다
+            self.assertIsNone(ctrl.accept(wrong_claude, 1000.0, "codex"))
+            ctrl.apply_status(wrong_claude, "codex")
+            # 비활성화된 서비스(gemini)의 늦은 응답도 무시된다
+            ctrl.apply_status(wrong_gemini, "gemini")
+            self.assertIsNone(ctrl.get_icon_status("codex"))
+
+            # 정상 codex 응답만 수락
+            self.assertIsNotNone(ctrl.accept(right_codex, 1001.0, "codex"))
+            ctrl.apply_status(right_codex, "codex")
+            self.assertEqual(ctrl.get_icon_status("codex").session.percent, 12)
+            self.assertEqual(ctrl.plan_text("codex"), "ChatGPT 플랜: Plus")
+
+    def test_codex_failure_dims_tile_and_preserves_sample_timestamp(self):
+        # P1-5 회귀: Codex 조회 실패 시 흐림(dim=True) 유지 및 샘플 시각 미갱신
+        ctrl = taskbar.UsageController()
+        cfg = dict(config.DEFAULTS, service="codex", services=["codex"])
+        old_ts = 100000.0
+        old = codex_api.Status(models.Limit(40), models.Limit(50), ok=True, plan="plus")
+        failed = codex_api.Status(models.none_limit(), models.none_limit(), ok=False, error="조회 실패")
+
+        with patch.object(config, "load", return_value=cfg), \
+             patch.object(taskbar.time, "time", return_value=old_ts + 5 * 86400), \
+             patch.object(codex_api, "get_status", return_value=failed):
+            ctrl.accept(old, old_ts, "codex")
+            ctrl.apply_status(old, "codex")
+            self.assertTrue(ctrl.render_items()[0].dim)
+
+            ctrl.refresh_services(["codex"], force=False)
+            item = ctrl.render_items()[0]
+            self.assertTrue(item.dim)
+            self.assertEqual(item.session_pct, 40)
+            self.assertEqual(ctrl._service_sample_ts["codex"], old_ts)
+
+        # 신선한 상태였더라도 조회 실패 직후에는 dim=True로 전환되어야 함
+        ctrl2 = taskbar.UsageController()
+        with patch.object(config, "load", return_value=cfg), \
+             patch.object(taskbar.time, "time", return_value=old_ts + 10), \
+             patch.object(codex_api, "get_status", return_value=failed):
+            ctrl2.accept(old, old_ts, "codex")
+            ctrl2.apply_status(old, "codex")
+            self.assertFalse(ctrl2.render_items()[0].dim)
+            ctrl2.refresh_services(["codex"], force=False)
+            self.assertTrue(ctrl2.render_items()[0].dim)
+            self.assertEqual(ctrl2._service_sample_ts["codex"], old_ts)
+
+    def test_find_codex_discovers_windows_store_msix_via_registry(self):
+        # Windows Store(MSIX) OpenAI.Codex_* 패키지를 HKCU 레지스트리에서 탐색하고 최신 mtime 선택
+        with tempfile.TemporaryDirectory() as td:
+            pkg_old = Path(td) / "OpenAI.Codex_1.0.0_x64__abc"
+            pkg_new = Path(td) / "OpenAI.Codex_1.1.0_x64__abc"
+            exe_old = pkg_old / "app" / "resources" / "codex.exe"
+            exe_new = pkg_new / "app" / "resources" / "codex.exe"
+            exe_old.parent.mkdir(parents=True)
+            exe_new.parent.mkdir(parents=True)
+            exe_old.write_bytes(b"MZ")
+            exe_new.write_bytes(b"MZ")
+            os.utime(exe_old, (1000, 1000))
+            os.utime(exe_new, (2000, 2000))
+
+            packages = {
+                "Other.App_1.0_x64__zzz": str(Path(td) / "other"),
+                "OpenAI.Codex_1.0.0_x64__abc": str(pkg_old),
+                "OpenAI.Codex_1.1.0_x64__abc": str(pkg_new),
+            }
+            keys = list(packages.keys())
+
+            class FakeKey:
+                def __init__(self, name):
+                    self.name = name
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class FakeWinReg:
+                HKEY_CURRENT_USER = 1
+
+                def OpenKey(self, root, subkey):
+                    return FakeKey(subkey)
+
+                def EnumKey(self, key, idx):
+                    if idx >= len(keys):
+                        raise OSError("no more items")
+                    return keys[idx]
+
+                def QueryValueEx(self, key, name):
+                    if name == "PackageRootFolder" and key.name in packages:
+                        return packages[key.name], 1
+                    raise FileNotFoundError(name)
+
+            with patch.object(codex_api, "winreg", FakeWinReg()), \
+                 patch.object(codex_api.shutil, "which", return_value=None), \
+                 patch.dict(os.environ, {"CODEX_BINARY": "", "LOCALAPPDATA": td}, clear=False):
+                self.assertEqual(codex_api.find_codex(), str(exe_new))
+
+    def test_find_codex_windows_skips_npm_cmd_in_favor_of_native_exe(self):
+        # R-2 회귀: Windows에서 shutil.which("codex")가 npm의 codex.cmd를 잡아버리지 않고
+        # 네이티브 codex.exe 번들을 찾는지 검증
+        with tempfile.TemporaryDirectory() as td:
+            npm_dir = Path(td) / "npm"
+            shim = npm_dir / "codex.cmd"
+            native = npm_dir / "node_modules" / "@openai" / "codex-win32-x64" / "bin" / "codex.exe"
+            native.parent.mkdir(parents=True)
+            shim.write_text("@echo off\n", encoding="utf-8")
+            native.write_bytes(b"MZ")
+
+            def fake_which(name):
+                if name in ("codex", "codex.cmd"):
+                    return str(shim)
+                return None
+
+            with patch.object(codex_api.sys, "platform", "win32"), \
+                 patch.object(codex_api, "winreg", None), \
+                 patch.object(codex_api.shutil, "which", side_effect=fake_which), \
+                 patch.dict(os.environ, {"CODEX_BINARY": "", "LOCALAPPDATA": td}, clear=False):
+                self.assertEqual(codex_api.find_codex(), str(native))
 
 
 if __name__ == "__main__":
